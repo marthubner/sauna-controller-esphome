@@ -35,6 +35,8 @@ substitutions:
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
+  includes:
+    - sauna_programs.h          # programs, heat-up estimate, plan packing - shared with the display
   on_boot:
     priority: 600
     then:
@@ -83,6 +85,14 @@ globals:
   - {id: g_test_ms,   type: uint32_t, initial_value: "0"}
   - {id: g_wk_tmp,    type: float, initial_value: "0"}
   - {id: g_wk_doy,    type: int,   initial_value: "-1"}   # day of year of the last weekly start / daily reset
+  # ---- one-off plan ("připraveno v"): date + time in plan_at, program in plan_p
+  - {id: g_plan_on,   type: bool,  initial_value: "false", restore_value: true}
+  - {id: g_plan_src,  type: int,   initial_value: "1", restore_value: true}     # who armed it: 1 panel, 2 HA (start_local src)
+  # ---- statistics for HA (sessions today, last heat-up, max temperature today)
+  - {id: g_st_doy,    type: int,   initial_value: "-1", restore_value: true}    # day of year the counters belong to
+  - {id: g_st_n,      type: int,   initial_value: "0", restore_value: true}
+  - {id: g_st_up,     type: int,   initial_value: "0", restore_value: true}     # minutes from start to ready, last session
+  - {id: g_st_max,    type: float, initial_value: "NAN", restore_value: true}
   - {id: g_t_seen,    type: uint32_t, initial_value: "0"}  # millis() of the last valid cabin reading
   - {id: g_disp_rx,   type: uint32_t, initial_value: "0"}  # millis() of the last display packet
   - {id: g_heat_req,  type: bool,  initial_value: "false"}   # someone wants the sauna on
@@ -351,6 +361,13 @@ sensor:
     unit_of_measurement: min
     update_interval: 2s
     lambda: 'return id(g_heat_req) ? (int) ((id(g_left_s) + 59) / 60) : 0;'
+  # ---- statistics (reset at midnight; a session counts when it reached "ready" or ran >= 30 min)
+  - {platform: template, name: Saunování dnes, icon: mdi:counter, state_class: total_increasing, accuracy_decimals: 0, update_interval: 60s, lambda: 'return id(g_st_n);'}
+  - {platform: template, name: Poslední nahřátí, icon: mdi:timer-sand, unit_of_measurement: min, accuracy_decimals: 0, update_interval: 60s, lambda: 'return id(g_st_up) > 0 ? (float) id(g_st_up) : NAN;'}
+  - {platform: template, name: Max. teplota dnes, device_class: temperature, unit_of_measurement: °C, accuracy_decimals: 0, update_interval: 60s, lambda: 'return id(g_st_max);'}
+  # ---- device health
+  - {platform: wifi_signal, name: Wi-Fi signál, update_interval: 60s, entity_category: diagnostic}
+  - {platform: uptime, name: Doba běhu, update_interval: 60s, entity_category: diagnostic}
 
 
   # ---- values published to the display over the link
@@ -360,6 +377,18 @@ sensor:
   - {platform: homeassistant, id: s_out, entity_id: "${outdoor_weather}", attribute: temperature, internal: true}   # outdoor, for the panel
   - {platform: template, id: s_prog, internal: true, update_interval: 2s, lambda: 'return id(g_prog);'}
   - {platform: template, id: s_test, internal: true, update_interval: 1s, lambda: 'return id(g_test);'}
+  # one-off plan for the panel: seconds until the ready time (-1 = none; exact up to 194 days) and its program
+  - platform: template
+    id: s_plan_in
+    internal: true
+    update_interval: 2s
+    lambda: |-
+      auto now = id(ha_time).now().is_valid() ? id(ha_time).now() : id(sntp_time).now();
+      if (!id(g_plan_on) || !now.is_valid()) return -1;
+      ESPTime a = id(plan_at).state_as_esptime(); a.recalc_timestamp_local();
+      const int64_t d = (int64_t) a.timestamp - now.timestamp;
+      return (float) std::max<int64_t>(0, std::min<int64_t>(d, 16000000));
+  - {platform: template, id: s_plan_p, internal: true, update_interval: 2s, lambda: 'return id(plan_p).active_index().value_or(0);'}
   - {platform: template, id: s_wk0, internal: true, update_interval: 2s, lambda: 'return id(wk_pack).execute(0), id(g_wk_tmp);'}
   - {platform: template, id: s_wk1, internal: true, update_interval: 2s, lambda: 'return id(wk_pack).execute(1), id(g_wk_tmp);'}
   - {platform: template, id: s_wk2, internal: true, update_interval: 2s, lambda: 'return id(wk_pack).execute(2), id(g_wk_tmp);'}
@@ -386,6 +415,7 @@ sensor:
   - {platform: packet_transport, id: r_prog, provider: "${display_name}", remote_id: req_prog, internal: true}
   - {platform: packet_transport, id: r_wk, provider: "${display_name}", remote_id: req_wk, internal: true}
   - {platform: packet_transport, id: r_test, provider: "${display_name}", remote_id: req_test, internal: true}
+  - {platform: packet_transport, id: r_plan, provider: "${display_name}", remote_id: req_plan, internal: true}   # one-off plan (plan_pack, off = cancel)
   - {platform: packet_transport, id: r_mask, provider: "${display_name}", remote_id: req_mask, internal: true}
   - platform: packet_transport
     id: r_seq
@@ -420,12 +450,19 @@ sensor:
           }
           // bit 8: the user planned a start at the panel - someone was at the sauna (unblocks HA starts, see start_local)
           if ((m & 256) && !id(door_open).state) id(g_cabin_ok) = true;
+          // bit 9: one-off plan set / cancelled at the panel (ready time as minute of the day: the next one from now)
+          if ((m & 512) && !std::isnan(id(r_plan).state)) {
+            const int v = (int) id(r_plan).state;
+            if (sauna::plan_on(v)) id(plan_arm).execute(1, sauna::plan_prog(v), sauna::plan_min(v));
+            else id(g_plan_on) = false;
+          }
           if ((m & 1) && !std::isnan(on)) {
             if (on > 0.5f && !id(g_heat_req)) id(start_local).execute(id(r_src).state > 0.5f ? 1 : 0);   // src 1 = the panel's one-time plan
             if (on < 0.5f && id(g_heat_req)) id(stop_all).execute();
           }
 
 text_sensor:
+  - {platform: version, name: Verze firmwaru, hide_timestamp: false, entity_category: diagnostic}
   - platform: template
     id: fault_text
     name: Porucha – popis
@@ -497,6 +534,16 @@ switch:
   - {platform: template, id: wk_en5, name: "Plán So", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
   - {platform: template, id: wk_en6, name: "Plán Ne", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
 
+  - platform: template                # one-off plan: ready at plan_at (date + time) with plan_p; also set on the panel
+    id: plan_on
+    name: Jednorázový plán
+    icon: mdi:calendar-star
+    lambda: return id(g_plan_on);
+    turn_on_action:                     # from HA: a remote start, needs the cabin check (src 2); a past time = next one
+      - script.execute: {id: plan_arm, src: 2, p: -1, minute: -1}
+    turn_off_action:
+      - lambda: id(g_plan_on) = false;
+
 select:
   - platform: template
     id: prog_sel
@@ -505,9 +552,8 @@ select:
     options: [Finská, Klasická, Jemná, Bio, Vlastní]   # Vlastní = target or length changed by hand (picking it does nothing)
     update_interval: 2s
     lambda: |-
-      static const int PT[4] = {90, 80, 65, 55}, PL[4] = {120, 180, 180, 120};
-      const int p = std::max(0, std::min(3, id(g_prog)));
-      if (id(g_target) != PT[p] || id(g_len_min) != PL[p]) return std::string("Vlastní");
+      const int p = sauna::prog(id(g_prog));
+      if (id(g_target) != sauna::PROG_T[p] || id(g_len_min) != sauna::PROG_L[p]) return std::string("Vlastní");
       return std::string(id(prog_sel).option_at(p));
     set_action:
       - script.execute: {id: apply_prog, p: !lambda 'return (int) id(prog_sel).index_of(x).value_or(0);'}
@@ -518,6 +564,7 @@ select:
   - {platform: template, id: wk_p4, name: "Plán Pá – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
   - {platform: template, id: wk_p5, name: "Plán So – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
   - {platform: template, id: wk_p6, name: "Plán Ne – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: plan_p, name: "Jednorázový plán – program", icon: mdi:playlist-check, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
 
 datetime:
   - {platform: template, id: wk_t0, type: time, name: "Plán Po – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
@@ -527,6 +574,7 @@ datetime:
   - {platform: template, id: wk_t4, type: time, name: "Plán Pá – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
   - {platform: template, id: wk_t5, type: time, name: "Plán So – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
   - {platform: template, id: wk_t6, type: time, name: "Plán Ne – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: plan_at, type: datetime, name: "Jednorázový plán – připraveno v", icon: mdi:clock-check-outline, optimistic: true, restore_value: true, initial_value: "2026-01-01 19:00:00"}
 
 button:
   - platform: template
@@ -596,11 +644,11 @@ script:
     parameters: {p: int}
     then:
       - lambda: |-
-          static const int PT[4] = {90, 80, 65, 55}, PL[4] = {120, 180, 180, 120};
-          if (p < 0 || p > 3) return;
+          if (p < 0 || p >= sauna::PROG_N) return;
           id(g_prog) = p;
-          if (id(g_target) != PT[p]) { id(g_target) = PT[p]; id(g_ready) = false; id(n_target).publish_state(PT[p]); }
-      - script.execute: {id: set_len, v: !lambda 'static const int PL[4] = {120, 180, 180, 120}; return PL[p];'}
+          const int t = sauna::PROG_T[p];
+          if (id(g_target) != t) { id(g_target) = t; id(g_ready) = false; id(n_target).publish_state(t); }
+      - script.execute: {id: set_len, v: !lambda 'return sauna::PROG_L[sauna::prog(p)];'}
 
   # weekly plan day -> packed float for the display: bit 16 on, bits 12-13 program, bits 0-11 minute of day
   - id: wk_pack
@@ -610,15 +658,14 @@ script:
           switch_::Switch *en[7] = {id(wk_en0), id(wk_en1), id(wk_en2), id(wk_en3), id(wk_en4), id(wk_en5), id(wk_en6)};
           datetime::TimeEntity *tm[7] = {id(wk_t0), id(wk_t1), id(wk_t2), id(wk_t3), id(wk_t4), id(wk_t5), id(wk_t6)};
           select::Select *pg[7] = {id(wk_p0), id(wk_p1), id(wk_p2), id(wk_p3), id(wk_p4), id(wk_p5), id(wk_p6)};
-          const int p = pg[d]->active_index().value_or(0);
-          id(g_wk_tmp) = (en[d]->state ? 65536 : 0) + p * 4096 + tm[d]->hour * 60 + tm[d]->minute;
+          id(g_wk_tmp) = sauna::plan_pack(en[d]->state, pg[d]->active_index().value_or(0), tm[d]->hour * 60 + tm[d]->minute);
 
   # set one weekly-plan day from the display (same packing + day in bits 17-19; day 7 = whole plan on/off)
   - id: wk_set
     parameters: {v: int}
     then:
       - lambda: |-
-          const int d = (v >> 17) & 7, on = (v >> 16) & 1, p = (v >> 12) & 3, mi = v & 4095;
+          const int d = (v >> 17) & 7, on = sauna::plan_on(v), p = sauna::plan_prog(v), mi = sauna::plan_min(v);
           if (d == 7) { if (on) id(wk_on).turn_on(); else id(wk_on).turn_off(); return; }
           switch_::Switch *en[7] = {id(wk_en0), id(wk_en1), id(wk_en2), id(wk_en3), id(wk_en4), id(wk_en5), id(wk_en6)};
           datetime::TimeEntity *tm[7] = {id(wk_t0), id(wk_t1), id(wk_t2), id(wk_t3), id(wk_t4), id(wk_t5), id(wk_t6)};
@@ -627,8 +674,29 @@ script:
           if (mi < 1440) tm[d]->make_call().set_time(mi / 60, mi % 60, 0).perform();
           pg[d]->make_call().set_index(p).perform();
 
+  # arm the one-off plan. src: 1 panel (counts as the cabin check), 2 HA (start needs it, see start_local).
+  # p / minute: program and ready time from the panel (-1 = keep plan_p / plan_at). The ready time becomes the NEXT
+  # time with that minute of the day if it is not in the future.
+  - id: plan_arm
+    parameters: {src: int, p: int, minute: int}
+    then:
+      - lambda: |-
+          auto now = id(ha_time).now().is_valid() ? id(ha_time).now() : id(sntp_time).now();
+          if (!now.is_valid()) { ESP_LOGW("sauna", "one-off plan refused: time unknown"); id(g_plan_on) = false; return; }
+          if (p >= 0) id(plan_p).make_call().set_index(sauna::prog(p)).perform();
+          ESPTime a = id(plan_at).state_as_esptime(); a.recalc_timestamp_local();
+          uint32_t at = a.timestamp;
+          const int m = minute >= 0 ? minute : a.hour * 60 + a.minute;
+          if (minute >= 0 || at <= now.timestamp) {
+            at = now.timestamp - (now.hour * 3600 + now.minute * 60 + now.second) + m * 60;
+            if (at <= now.timestamp) at += 86400;
+            id(plan_at).make_call().set_datetime(ESPTime::from_epoch_local(at)).perform();
+          }
+          id(g_plan_src) = src; id(g_plan_on) = true;
+          ESP_LOGI("sauna", "one-off plan armed (%s): ready %02d:%02d", src == 1 ? "panel" : "HA", m / 60, m % 60);
+
   # event for the panel's diagnostic log (code: 1 start 2 stop 3 start refused 4 fault 5 fault cleared 6 thermostat
-  # 7 ready 8 door 9 cabin checked 10 relay test 11 boot 12 weekly start 13 display link)
+  # 7 ready 8 door 9 cabin checked 10 relay test 11 boot 12 weekly start 13 display link 14 one-off plan: 0 start 1 missed)
   - id: ev
     mode: queued
     parameters: {code: int, arg: int}
@@ -659,7 +727,7 @@ packet_transport:
     update_interval: 2s
     ping_pong_enable: false               # anti-replay handshake off: it kept rejecting the data on this wired link (2026-12-23)
     encryption: !secret link_encryption_key
-    sensors: [t_cabin, s_target, s_len, s_left, s_state, s_fault, p_total, e_today, s_on_min, s_out, s_prog, s_wk0, s_wk1, s_wk2, s_wk3, s_wk4, s_wk5, s_wk6, s_test,
+    sensors: [t_cabin, s_target, s_len, s_left, s_state, s_fault, p_total, e_today, s_on_min, s_out, s_prog, s_wk0, s_wk1, s_wk2, s_wk3, s_wk4, s_wk5, s_wk6, s_test, s_plan_in, s_plan_p,
               v_l1, i_l1, i_l2, i_l3, e_total, d_flags, d_adc, d_tage, d_rise, d_on, d_up, d_sys, d_loop, d_ip, d_build, d_rst, d_ev]   # d_*: Diagnostika page
     binary_sensors: [b_heat, b_ready, b_door, b_light, b_fuse, b_wk_on]
     providers:
@@ -688,7 +756,7 @@ interval:
           if (alive && !hard) { hb = !hb; if (hb) id(o_wdog).turn_on(); else id(o_wdog).turn_off(); id(g_wd_ms) = millis(); }
           else id(o_wdog).turn_off();
 
-  # ---- weekly plan (set on the panel): start so the sauna is ready at the planned time;
+  # ---- plans: start so the sauna is ready at the planned time (one-off plan first, then the weekly plan);
   #      also resets today's counters at midnight
   - interval: 20s
     then:
@@ -697,21 +765,52 @@ interval:
           if (!now.is_valid()) return;
           static int reset_doy = -1;
           if (reset_doy != now.day_of_year) { if (reset_doy != -1) id(g_heat_s_today) = 0; reset_doy = now.day_of_year; }
+          if (id(g_st_doy) != now.day_of_year) { id(g_st_doy) = now.day_of_year; id(g_st_n) = 0; id(g_st_max) = NAN; }
+          const float t = id(t_cabin).state;
+          // one-off plan: dropped if the controller was off long past its time (no start hours late)
+          if (id(g_plan_on)) {
+            const int p = sauna::prog(id(plan_p).active_index().value_or(0));
+            ESPTime a = id(plan_at).state_as_esptime(); a.recalc_timestamp_local();
+            const uint32_t at = a.timestamp;
+            if (now.timestamp > at + 1800) {
+              id(g_plan_on) = false; id(ev).execute(14, 1);
+              ESP_LOGW("sauna", "one-off plan for %02d:%02d missed (controller was off)", a.hour, a.minute);
+            } else if (now.timestamp + sauna::heat_min(sauna::PROG_T[p], t) * 60 >= at) {
+              id(g_plan_on) = false;
+              if (!id(g_heat_req)) {                        // already on by hand: nothing to do
+                ESP_LOGI("sauna", "one-off plan: program %d ready at %02d:%02d", p, a.hour, a.minute);
+                id(ev).execute(14, 0);
+                id(apply_prog).execute(p);
+                id(start_local).execute(id(g_plan_src));
+              }
+            }
+          }
           if (!id(wk_on).state || id(g_heat_req) || id(g_wk_doy) == now.day_of_year) return;
           const int d = (now.day_of_week + 5) % 7;               // ESPTime: 1 = Sunday -> Mon = 0
           id(wk_pack).execute(d);
           const int v = (int) id(g_wk_tmp);
-          if (!(v & 65536)) return;
-          const int ready = v & 4095, p = (v >> 12) & 3, nowm = now.hour * 60 + now.minute;
-          static const int PT[4] = {90, 80, 65, 55}, PL[4] = {120, 180, 180, 120};
-          const float t = std::isnan(id(t_cabin).state) ? 22.0f : std::min(id(t_cabin).state, 40.0f);
-          const int heat = std::max(10, (int) ceilf((PT[p] - t) / 1.1f) + 5);
+          if (!sauna::plan_on(v)) return;
+          const int ready = sauna::plan_min(v), p = sauna::plan_prog(v), nowm = now.hour * 60 + now.minute;
+          const int heat = sauna::heat_min(sauna::PROG_T[p], t);
           if (nowm < ready - heat || nowm >= ready) return;
           id(g_wk_doy) = now.day_of_year;
           ESP_LOGI("sauna", "weekly plan: day %d program %d ready at %02d:%02d", d, p, ready / 60, ready % 60);
           id(ev).execute(12, d);
           id(apply_prog).execute(p);
           id(start_local).execute(1);
+
+  # ---- statistics for HA: a session counts when it reached "ready" or ran >= 30 min (on/off tests do not count)
+  - interval: 1s
+    then:
+      - lambda: |-
+          static bool was_on = false, up_done = false; static uint32_t t_on = 0;
+          const bool on = id(g_heat_req);
+          if (on && !was_on) { t_on = millis(); up_done = false; }
+          if (on && id(g_ready) && !up_done) { up_done = true; id(g_st_up) = (int) ((millis() - t_on + 30000) / 60000); }
+          if (!on && was_on && (up_done || millis() - t_on >= 30u * 60u * 1000u)) id(g_st_n) += 1;
+          was_on = on;
+          const float t = id(t_cabin).state;
+          if (on && !std::isnan(t) && (std::isnan(id(g_st_max)) || t > id(g_st_max))) id(g_st_max) = t;
 
   # ---- control loop (1 s)
   - interval: 1s

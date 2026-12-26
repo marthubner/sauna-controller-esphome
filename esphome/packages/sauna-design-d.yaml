@@ -1,4 +1,4 @@
-# Design D "Senior-friendly" (UI audit 2026-12-23).
+# Design D "Senior-friendly" (UI audit 2026-12-23: docs/ui-audit.md, mockups build/ui-proposal-*.png).
 # Rules: touch targets >= 64 px (12 mm on the 7" panel), captions 19 px, body 22 px, emphasis 24 px, values 34 px.
 # Grid: margin 24, content y 92..464, left column x 24..476, right column x 496..776 (equal halves 24..390 / 410..776).
 # Spacing: 20 between any two panels (both directions), 20 inside cards, 12 between buttons of one group,
@@ -9,13 +9,24 @@
 
 esphome:
   includes:
+    - sauna_programs.h          # programs, heat-up estimate, plan packing - shared with the controller
     - sauna_ui.h
     - sauna_vl53.h
 
 font:
+  - {file: "fonts/Inter-700-tnum.ttf", id: f_alert, size: 56, glyphsets: [GF_Latin_Core], bpp: 4}   # fault on idle, water leak
+  - {file: "fonts/Inter-300-tnum.ttf", id: f_ptime, size: 56, glyphs: "0123456789:", bpp: 4}   # plan: time between its four buttons
+  - {file: "fonts/Inter-700-tnum.ttf", id: f_ptgt, size: 26, glyphs: "0123456789 °C", bpp: 4}   # plan: program buttons
+  - {file: "fonts/Inter-700-tnum.ttf", id: f_band, size: 40, glyphs: "Připraveno", bpp: 4}
+  - file: {type: web, url: "https://cdnjs.cloudflare.com/ajax/libs/MaterialDesign-Webfont/7.4.47/fonts/materialdesignicons-webfont.ttf"}
+    id: i_alert
+    size: 96
+    bpp: 4
+    glyphs: ["\U000F0026"]   # alert
   - {file: "fonts/Inter-300-tnum.ttf", id: f_temp, size: 168, glyphs: "0123456789-–", bpp: 4}
   - {file: "fonts/Inter-300-tnum.ttf", id: f_degc, size: 56,  glyphs: "°C", bpp: 4}
-  - {file: "fonts/Inter-300-tnum.ttf", id: f_tgt,  size: 44,  glyphs: "0123456789/°C ", bpp: 4}   # "/90 °C" after the big temperature
+  - {file: "fonts/Inter-300-tnum.ttf", id: f_tgt,  size: 60,  glyphs: "0123456789/°C ", bpp: 4}   # "/90 °C" after the big temperature
+  - {file: "fonts/Inter-300-tnum.ttf", id: f_itgt, size: 84, glyphs: "0123456789/°C ", bpp: 4}
   - {file: "fonts/Inter-300-tnum.ttf", id: f_idle, size: 150, glyphs: "0123456789:°C -–", bpp: 4}
   - {file: "fonts/Inter-700-tnum.ttf", id: f_st,   size: 24,  glyphsets: [GF_Latin_Core], glyphs: "°·–→", bpp: 4}
   - {file: "fonts/Inter-700-tnum.ttf", id: f_main, size: 34,  glyphsets: [GF_Latin_Core], bpp: 4}
@@ -49,14 +60,17 @@ globals:
   - {id: g_rx_ms, type: uint32_t, initial_value: "0"}
   - {id: g_rx_gap, type: uint32_t, initial_value: "0"}                          # longest gap in the last minute (ms)
   - {id: g_hold_n, type: int, initial_value: "0"}    # repeats of the current long press on a +/- button
-  - {id: g_plan_on, type: bool, restore_value: true, initial_value: "false"}   # one-off "ready at"
+  - {id: g_rdy_l, type: bool, initial_value: "false"}      # ready at the last refresh
+  - {id: g_call, type: uint32_t, initial_value: "0"}       # green "Připraveno" band on idle since (millis), 0 = no band
+  # one-off "ready at": the CONTROLLER owns the plan and starts the sauna (also without the panel); the panel shows it
+  # (plan_sync) and sends set / cancel (g_plan_req). g_plan_min / g_plan_p are the dialog's draft while no plan is set.
+  - {id: g_plan_on, type: bool, initial_value: "false"}                      # mirror of the controller
+  - {id: g_plan_at, type: uint32_t, initial_value: "0"}                      # mirror: epoch when it should be READY
   - {id: g_plan_min, type: int, restore_value: true, initial_value: "1140"}   # minutes of day (19:00)
-  - {id: g_plan_at, type: uint32_t, restore_value: true, initial_value: "0"}  # epoch when it should be READY
+  - {id: g_plan_p, type: int, restore_value: true, initial_value: "-1"}     # its program 0-3 (temperature + length); -1 = not chosen yet: the one on home
   - {id: g_wd, type: int, initial_value: "0"}                                  # day shown in the week editor
   - {id: g_page, type: int, initial_value: "0"}                                # 0 home 1 programs 2 plan 3 settings 4 week editor 5 service 6 display
-  - {id: g_night_on, type: bool, restore_value: true, initial_value: "true"}    # backlight off at night (tap wakes it for 1 min)
-  - {id: g_night_from, type: int, restore_value: true, initial_value: "0"}      # minute of day
-  - {id: g_night_to, type: int, restore_value: true, initial_value: "480"}
+  # g_night_on / g_night_from / g_night_to: sauna-core.yaml (settings shared with HA)
   # ---- statistics (page Statistiky): kept on the panel, written once a day. Index 0 = yesterday.
   - {id: g_hd_kwh, type: 'std::array<int, 30>', restore_value: true, initial_value: 'std::array<int, 30>{}'}   # kWh x10 per day
   - {id: g_hd_min, type: 'std::array<int, 30>', restore_value: true, initial_value: 'std::array<int, 30>{}'}   # heating minutes
@@ -90,27 +104,6 @@ globals:
   - {id: g_dlg, type: int, initial_value: "0"}                                  # open dialog: 1 plan 2 weekly plan 3 alarm
 
 interval:
-  - interval: 1s
-    then:
-      - lambda: |-
-          // one-off "ready at": ask the controller to start in time (start = ready time - estimated heat-up)
-          if (!id(g_plan_on)) return;
-          auto now = id(ha_time).now().is_valid() ? id(ha_time).now() : id(sntp_time).now();
-          if (!now.is_valid()) return;
-          const int heat = sui::heat_min(id(g_target), id(g_temp));
-          char b[72];
-          if (now.timestamp > id(g_plan_at) + 1800) {      // restored after a reboot long past its time: do not start late
-            id(g_plan_on) = false;
-            ESPTime r = ESPTime::from_epoch_local(id(g_plan_at));
-            snprintf(b, sizeof b, "Plán na %02d:%02d propadl – displej byl vypnutý", r.hour, r.minute);
-            id(show_banner).execute(std::string(b), ${c_warn}); return;
-          }
-          if (now.timestamp + heat * 60 < id(g_plan_at)) return;
-          id(g_plan_on) = false;
-          const time_t at = std::max((time_t) id(g_plan_at), (time_t) (now.timestamp + heat * 60));   // too late to make it?
-          ESPTime r = ESPTime::from_epoch_local(at);
-          snprintf(b, sizeof b, "Plánované zapnutí · připraveno %sv %02d:%02d", at > (time_t) id(g_plan_at) + 120 ? "asi " : "", r.hour, r.minute);
-          id(plan_start).execute(std::string(b));
   # statistics + session graph bookkeeping
   - interval: 1s
     then:
@@ -154,7 +147,7 @@ interval:
             const int slot = (int) ((now.timestamp - id(g_g0)) / 60);
             if (slot >= id(g_gn) && id(g_gn) < 360) { id(g_gs)[id(g_gn)] = id(g_temp); id(g_gn) += 1; }
           }
-  # night: backlight off (not while the sauna is on or there is a fault); a tap wakes it, 1 min later it goes off again
+  # night: backlight off (not while the sauna is on or there is a fault); a tap wakes it, cfg_night_s later it goes off again
   - interval: 1s
     then:
       - lambda: |-
@@ -168,7 +161,7 @@ interval:
           const bool busy = id(g_on) || id(g_fault) > 0;
           if (id(g_scr_off) == 2 && (!night || busy)) id(screen_wake).execute();
           else if (id(g_scr_off) == 1 && id(g_fault) > 0) id(screen_wake).execute();
-          else if (night && !busy && !id(g_scr_off) && !id(g_dlg) && lv_disp_get_inactive_time(NULL) > 60000) id(screen_off).execute(2);
+          else if (night && !busy && !id(g_scr_off) && !id(g_dlg) && lv_disp_get_inactive_time(NULL) > id(cfg_night_s).state * 1000) id(screen_off).execute(2);
 
 script:
   - id: ui_refresh
@@ -176,15 +169,32 @@ script:
       - lambda: |-
           using namespace sui;
           char b[96];
-          static const char *PN[4] = {"Finská", "Klasická", "Jemná", "Bio"};
+          const char *const *PN = sauna::PROG_NAME;
           const float t = id(g_temp);
           const bool on = id(g_on), ready = id(g_ready), door = id(g_door_open), paused = on && id(g_paused), ctl = id(g_ctl);
           const int f = id(g_fault), pg = std::max(0, std::min(3, id(g_prog)));
           // target or length changed by hand -> no longer that program: show "Vlastní" and mark no program card
-          static const int PT_[4] = {90, 80, 65, 55}, PL_[4] = {120, 180, 180, 120};
+          const int *PT_ = sauna::PROG_T, *PL_ = sauna::PROG_L;
           const bool custom = id(g_target) != PT_[pg] || id(g_len_min) != PL_[pg];
           const char *pname = custom ? "Vlastní" : PN[pg];
           auto now = id(ha_time).now().is_valid() ? id(ha_time).now() : id(sntp_time).now();
+          // next start within 24 h: the one-off plan or the weekly plan, whichever comes first (same estimate as the controller)
+          uint32_t nx_on = 0, nx_rdy = 0; int nx_p = -1;
+          if (ctl && !on && now.is_valid()) {
+            if (id(g_plan_on)) { nx_p = std::max(0, std::min(3, id(g_plan_p) < 0 ? id(g_prog) : id(g_plan_p))); nx_rdy = id(g_plan_at); nx_on = nx_rdy - heat_min(PT_[nx_p], t) * 60; }
+            const uint32_t mid = now.timestamp - (now.hour * 3600 + now.minute * 60 + now.second);
+            if (id(g_wk_on)) for (int k = 0; k < 2; k++) {
+              const int v = id(g_wk)[(now.day_of_week + 5 + k) % 7], wp = (v >> 12) & 3;
+              const uint32_t r = mid + (k * 1440 + (v & 4095)) * 60, s = r - heat_min(PT_[wp], t) * 60;
+              if ((v & 65536) && s > now.timestamp && s < now.timestamp + 86400 && (!nx_on || s < nx_on)) { nx_on = s; nx_rdy = r; nx_p = wp; }
+            }
+          }
+          char nx_a[32] = ""; char nx_b[32] = "";             // "zítra v 17:55", "připraveno v 19:00"
+          if (nx_on) {
+            ESPTime a = ESPTime::from_epoch_local(nx_on), r = ESPTime::from_epoch_local(nx_rdy);
+            snprintf(nx_a, sizeof nx_a, "%sv %02d:%02d", a.day_of_year == now.day_of_year ? "" : "zítra ", a.hour, a.minute);
+            snprintf(nx_b, sizeof nx_b, "připraveno v %02d:%02d", r.hour, r.minute);
+          }
           // ---- status sentence (words, not only colour)
           static const char *ft[7] = {"", "Porucha: čidlo teploty nefunguje", "Porucha: přehřátí",
                                        "Porucha: teplota neroste", "Porucha: tepelná pojistka",
@@ -193,7 +203,7 @@ script:
           if (!ctl && millis() < 20000) { dot = ${c_t3}; col = ${c_t2}; st = "Připojuji řídicí jednotku…"; }   // normal start
           else if (!ctl)     { dot = ${c_err}; col = ${c_err}; st = "Řídicí jednotka nepřipojena"; }
           else if (f > 0)    { dot = ${c_err}; col = ${c_err}; st = f < 7 ? ft[f] : "Porucha"; }
-          else if (!on)      { dot = ${c_t3}; st = door ? "Vypnuto · dveře otevřené" : "Vypnuto"; }
+          else if (!on)      { dot = ${c_t3}; st = door ? "Vypnuto · dveře otevřené" : "Vypnuto"; if (!door && nx_on) { st += " · zapne se "; st += nx_a; } }
           else if (paused)   { dot = ${c_warn}; col = ${c_warn}; st = "Pozastaveno – zavřete dveře"; }
           else if (door)     { dot = ${c_warn}; col = ${c_warn}; st = "Dveře otevřené – zavřete je"; }   // pauses after 10 s
           else if (ready)    { dot = ${c_ok}; st = "Připraveno";
@@ -203,38 +213,43 @@ script:
           else {
             dot = ${c_acc}; st = "Nahřívá se";
             if (!std::isnan(t)) {
-              const int m = (int) ceilf(fmaxf(1.0f, (id(g_target) - t) / 1.1f));
-              if (now.is_valid()) { ESPTime r = ESPTime::from_epoch_local(now.timestamp + m * 60);
-                                    snprintf(b, sizeof b, " · připraveno asi v %02d:%02d", r.hour, r.minute); }
-              else snprintf(b, sizeof b, " · ještě asi %d min", m);
-              st += b;
+              st += " · "; st += pname;
             }
           }
           bg(id(dot_state), dot); fg(id(lbl_state), col); text(id(lbl_state), st.c_str());
           // ---- temperature (grey dashes, no unit, when unknown)
           if (std::isnan(t)) text(id(lbl_temp), "--"); else { snprintf(b, sizeof b, "%.0f", t); text(id(lbl_temp), b); }
           fg(id(lbl_temp), std::isnan(t) ? ${c_off} : ${c_t1});
-          hidden(id(lbl_degc), std::isnan(t) || t >= 99.5f);   // 3 digits: no room for both units
-          snprintf(b, sizeof b, "/%d °C", id(g_target)); text(id(lbl_tgt), b);
+          hidden(id(lbl_degc), !(t >= 99.5f));   // 3 digits: no room for both units
+          snprintf(b, sizeof b, t >= 99.5f ? "/%d" : "/%d °C", id(g_target)); text(id(lbl_tgt), b);
           // under it: how long until something happens (relative; the status line above has the clock time)
           {
             auto dur = [&](int mins, const char *pre) {
               if (mins < 60) snprintf(b, sizeof b, "%s %d min · %s", pre, mins, pname);
               else snprintf(b, sizeof b, "%s %d h %02d min · %s", pre, mins / 60, mins % 60, pname); };
-            if (!on || paused || door || f > 0) snprintf(b, sizeof b, "%s", pname);
+            if (nx_on && f == 0) snprintf(b, sizeof b, "%s · %s", nx_p < 0 ? pname : PN[nx_p], nx_b);
+            else if (!on || paused || door || f > 0) snprintf(b, sizeof b, "%s", pname);
             else if (ready) dur((int) ((id(g_left_s) + 59) / 60), "Vypne se za");
             else if (std::isnan(t)) snprintf(b, sizeof b, "%s", pname);
-            else dur((int) ceilf(fmaxf(1.0f, (id(g_target) - t) / 1.1f)), "Připraveno za");
-            text(id(lbl_sub), b);
+            else {
+              const int m = std::max(1, sauna::heat_left_min(id(g_target), t)); char at[16] = "";
+              if (now.is_valid()) { ESPTime r = ESPTime::from_epoch_local(now.timestamp + m * 60); snprintf(at, sizeof at, " · v %02d:%02d", r.hour, r.minute); }
+              if (m < 60) snprintf(b, sizeof b, "Připraveno za %d min%s", m, at); else snprintf(b, sizeof b, "Připraveno za %d h %02d min%s", m / 60, m % 60, at);
+            }
+            text(id(lbl_sub), b); fg(id(lbl_sub), on && !ready && !door && !paused && f == 0 && !std::isnan(t) ? ${c_t1} : ${c_t2});
           }
           // bar = progress to the target: empty at 20 °C, full at the target (no scale, no tick)
           float fr = std::isnan(t) ? 0.0f : (t - 20.0f) / std::max(1.0f, id(g_target) - 20.0f); fr = fr < 0 ? 0 : (fr > 1 ? 1 : fr);
           w(id(track_fill), std::max(12, (int) (fr * 452)));
           bg(id(track_fill), !on ? ${c_s2} : (paused ? ${c_warn} : (ready ? ${c_ok} : ${c_acc})));
           // ---- light toggle
-          bg(id(btn_light), id(g_light) ? ${c_acc} : ${c_s2});
-          fg(id(light_i), id(g_light) ? ${c_on_acc} : ${c_t1}); fg(id(light_l), id(g_light) ? ${c_on_acc} : ${c_t1});
-          text(id(light_i), id(g_light) ? "\U000F06E8" : "\U000F0336");
+          const bool lit = ctl && id(g_light);
+          bg(id(btn_light), !ctl ? ${c_s1} : (lit ? ${c_acc} : ${c_s2}));
+          fg(id(light_i), !ctl ? ${c_off} : (lit ? ${c_on_acc} : ${c_t1})); fg(id(light_l), !ctl ? ${c_off} : (lit ? ${c_on_acc} : ${c_t1}));
+          { lv_obj_t *sb[4] = {id(st_b0), id(st_b1), id(st_b2), id(st_b3)}, *sl[4] = {id(st_l0), id(st_l1), id(st_l2), id(st_l3)};
+            for (int i = 0; i < 4; i++) { bg(sb[i], ctl ? ${c_s2} : ${c_s1}); fg(sl[i], ctl ? ${c_t1} : ${c_off}); }
+            fg(id(lbl_target), ctl ? ${c_t1} : ${c_off}); fg(id(lbl_len), ctl ? ${c_t1} : ${c_off}); }
+          text(id(light_i), lit ? "\U000F06E8" : "\U000F0336");
           // ---- info tile: power while on, today's use otherwise
           if (on) { text(id(info_cap), "VÝKON"); snprintf(b, sizeof b, "%.1f kW", id(g_power)); }
           else { text(id(info_cap), "DNES"); const int hs = (int) id(g_heat_s) / 60; snprintf(b, sizeof b, "%d:%02d h · %.1f kWh", hs / 60, hs % 60, id(g_kwh)); }
@@ -258,8 +273,16 @@ script:
           if (now.is_valid()) snprintf(clk, sizeof clk, "%02d:%02d", now.hour, now.minute);
           text(id(lbl_clock), clk);
           const bool idle_on = on && ctl && f == 0;
-          hidden(id(idle_hdr), !idle_on); hidden(id(idle_bar), !idle_on); hidden(id(idle_eta), !idle_on);
-          lv_obj_set_y(id(idle_big), idle_on ? -86 : -30); lv_obj_set_y(id(idle_sub), idle_on ? 340 : 310);
+          const bool bad = f > 0 || (!ctl && millis() >= 20000);   // big red text instead of the clock (idle_row: see post_refresh)
+          hidden(id(idle_ft), !bad); hidden(id(idle_fm), !bad);
+          // green band: from ready until the door is opened, 10 min at most
+          if (on && ready && !id(g_rdy_l)) id(g_call) = millis();
+          id(g_rdy_l) = on && ready;
+          if (!idle_on || !ready || door || paused || millis() - id(g_call) >= 600000) id(g_call) = 0;
+          const bool band = id(g_call) != 0;
+          hidden(id(idle_band), !band); text(id(idle_bclk), clk);
+          hidden(id(idle_hdr), !idle_on || band); hidden(id(idle_bar), !idle_on); hidden(id(idle_eta), !idle_on);
+          lv_obj_set_y(id(idle_row), idle_on ? -64 : -30); hidden(id(idle_tgt), !idle_on); lv_obj_set_y(id(idle_sub), idle_on ? 330 : 310);
           if (idle_on) {
             // heating / ready: state + clock on top, big cabin temperature, progress bar, then "when" twice:
             // relative (big, what you want to know from across the room) and the clock time (small)
@@ -267,7 +290,8 @@ script:
             bg(id(idle_dot), dot); fg(id(idle_word), dot == ${c_acc} ? ${c_t1} : dot);
             text(id(idle_word), paused ? "Pozastaveno" : (door ? "Dveře otevřené" : (ready ? "Připraveno" : "Nahřívá se")));
             text(id(idle_clk), clk);
-            if (std::isnan(t)) text(id(idle_big), "--"); else { snprintf(b, sizeof b, "%.0f °C", t); text(id(idle_big), b); }
+            if (std::isnan(t)) text(id(idle_big), "--"); else { snprintf(b, sizeof b, "%.0f", t); text(id(idle_big), b); }
+            snprintf(b, sizeof b, "/%d °C", id(g_target)); text(id(idle_tgt), b);
             w(id(idle_fill), std::max(14, (int) (fr * 560)));
             bg(id(idle_fill), paused || door ? ${c_warn} : (ready ? ${c_ok} : ${c_acc}));
             auto dur = [&](int mins, const char *pre) {            // "za 25 min" / "za 1 h 05 min"
@@ -275,33 +299,40 @@ script:
               else snprintf(b, sizeof b, "%s %d h %02d min", pre, mins / 60, mins % 60); };
             char at[24] = "";
             if (paused || door) { text(id(idle_eta), "Zavřete dveře"); fg(id(idle_eta), ${c_warn});
-                                  snprintf(b, sizeof b, "%s · cíl %d °C", pname, id(g_target)); text(id(idle_sub), b); }
+                                  text(id(idle_sub), pname); }
             else if (ready) {
               const int ml = (int) ((id(g_left_s) + 59) / 60);
               dur(ml, "Vypne se za"); text(id(idle_eta), b); fg(id(idle_eta), ${c_t1});
               if (now.is_valid()) { ESPTime r = ESPTime::from_epoch_local(now.timestamp + (time_t) id(g_left_s)); snprintf(at, sizeof at, "v %02d:%02d · ", r.hour, r.minute); }
-              snprintf(b, sizeof b, "%s%s · cíl %d °C", at, pname, id(g_target)); text(id(idle_sub), b);
+              snprintf(b, sizeof b, "%s%s", at, pname); text(id(idle_sub), b);
             } else if (std::isnan(t)) {
               text(id(idle_eta), "Nahřívá se"); fg(id(idle_eta), ${c_t1});
-              snprintf(b, sizeof b, "%s · cíl %d °C", pname, id(g_target)); text(id(idle_sub), b);
+              text(id(idle_sub), pname);
             } else {
-              const int m = (int) ceilf(fmaxf(1.0f, (id(g_target) - t) / 1.1f));
+              const int m = std::max(1, sauna::heat_left_min(id(g_target), t));
               dur(m, "Připraveno za"); text(id(idle_eta), b); fg(id(idle_eta), ${c_t1});
               if (now.is_valid()) { ESPTime r = ESPTime::from_epoch_local(now.timestamp + m * 60); snprintf(at, sizeof at, "kolem %02d:%02d · ", r.hour, r.minute); }
-              snprintf(b, sizeof b, "%s%s · cíl %d °C", at, pname, id(g_target)); text(id(idle_sub), b);
+              snprintf(b, sizeof b, "%s%s", at, pname); text(id(idle_sub), b);
             }
           } else if (f > 0 || col == ${c_err}) {                // fault / no controller: say it big and red
-            text(id(idle_title), st.c_str()); fg(id(idle_title), ${c_err}); hidden(id(idle_title), false);
-            text(id(idle_big), clk); text(id(idle_sub), "");
+            static const char *fs[7] = {"", "Čidlo teploty nefunguje", "Přehřátí", "Teplota neroste", "Tepelná pojistka", "Relé nevypnulo", "Výpadek fáze"};
+            static const char *fd[7] = {"", "Zkontrolujte saunu a potvrďte poruchu", "Topení je vypnuté, zkontrolujte saunu", "Zkontrolujte saunu a potvrďte poruchu",
+                                         "Zkontrolujte saunu a potvrďte poruchu", "Volejte servis!", "Zkontrolujte saunu a potvrďte poruchu"};
+            hidden(id(idle_title), true); hidden(id(idle_hdr), false);
+            bg(id(idle_dot), ${c_err}); fg(id(idle_word), ${c_err}); text(id(idle_word), ctl ? "Porucha" : "Řídicí jednotka"); text(id(idle_clk), clk);
+            text(id(idle_ft), !ctl ? "Nepřipojena" : (f < 7 ? fs[f] : "Porucha"));
+            text(id(idle_fm), !ctl ? "Saunu teď nelze z displeje ovládat" : (f < 7 ? fd[f] : "Zkontrolujte saunu"));
+            text(id(idle_sub), "");
           } else {
             hidden(id(idle_title), true);
             text(id(idle_big), clk);
-            text(id(idle_sub), ctl && !on ? "Vypnuto" : st.c_str());   // the door has its own slot below
+            if (nx_on) snprintf(b, sizeof b, "Zapne se %s · %s", nx_a, nx_b); else snprintf(b, sizeof b, "%s", ctl && !on ? "Vypnuto" : st.c_str());
+            text(id(idle_sub), b); fg(id(idle_sub), nx_on ? ${c_t1} : ${c_t2});   // the door has its own slot below
           }
           // ---- programs: mark the current one
           lv_obj_t *pc[4] = {id(pc0), id(pc1), id(pc2), id(pc3)};
           lv_obj_t *pk[4] = {id(pk0), id(pk1), id(pk2), id(pk3)};
-          for (int i = 0; i < 4; i++) { border(pc[i], ${c_acc}, !custom && i == pg ? 3 : 0); hidden(pk[i], custom || i != pg); }
+          for (int i = 0; i < 4; i++) { border(pc[i], !custom && i == pg ? ${c_acc} : ${c_s1}, 3); hidden(pk[i], custom || i != pg); }
           // ---- settings: status list (words + colour)
           { char ts[24];
             if (!ctl) snprintf(ts, sizeof ts, "?");
@@ -522,7 +553,7 @@ script:
           const int PW = 344, PH = 240;                    // plot: 20..100 °C over PH px
           auto Y = [&](float c) { return (lv_value_precise_t) (PH - (std::max(20.0f, std::min(100.0f, c)) - 20.0f) * PH / 80.0f); };
           int eta = 0;
-          if (heating && !std::isnan(t)) eta = (int) ceilf(std::max(0.0f, (tg - t) / 1.1f));
+          if (heating && !std::isnan(t)) eta = sauna::heat_left_min(tg, t);
           const int span = std::max(60, ((std::max(n, 1) + eta + 14) / 15) * 15);   // minutes, 15 min steps
           auto X = [&](float m) { return (lv_value_precise_t) (m * PW / span); };
           for (int i = 0; i < n; i++) { pm[i].x = X(i); pm[i].y = Y(id(g_gs)[i]); }
@@ -530,10 +561,10 @@ script:
           lv_line_set_points(id(gr_meas)->obj, pm, std::max(2, n)); hidden(id(gr_meas)->obj, n == 0);
           pt[0].x = 0; pt[0].y = Y(tg); pt[1].x = PW; pt[1].y = Y(tg); lv_line_set_points(id(gr_tgt)->obj, pt, 2);
           const bool est = heating && n > 0 && eta > 0;
-          if (est) { pe[0] = pm[n - 1]; pe[1].x = X(n - 1 + eta); pe[1].y = Y(tg); lv_line_set_points(id(gr_est)->obj, pe, 2);
+          if (est) { pe[0] = pm[n - 1]; pe[1].x = X(n - 1 + eta); pe[1].y = Y(tg); sui::dashes(id(gr_est)->obj, pe[0], pe[1]);
                      pr[0].x = pe[1].x; pr[0].y = Y(tg); pr[1].x = pe[1].x; pr[1].y = PH; lv_line_set_points(id(gr_rdy)->obj, pr, 2); }
-          hidden(id(gr_est)->obj, !est); hidden(id(gr_rdy)->obj, !est);
-          char b[40];
+          if (!est) sui::dashes_hide(); hidden(id(gr_rdy)->obj, !est);
+          char b[56];
           snprintf(b, sizeof b, "cíl %d", tg); text(id(gr_tl), b); lv_obj_set_y(id(gr_tl), 76 + (int) Y(tg) - 26);
           lv_obj_t *xl[5] = {id(gr_x0), id(gr_x1), id(gr_x2), id(gr_x3), id(gr_x4)};
           for (int i = 0; i < 5; i++) {
@@ -542,8 +573,9 @@ script:
             text(xl[i], b);
           }
           // right column + status
-          { std::string gs = lv_label_get_text(id(lbl_state)); const size_t p = gs.find(" asi v ");   // same sentence as the home status;
-            if (p != std::string::npos) gs.replace(p, 7, " v ");          // narrower column: "asi" dropped, the dashed line says it is an estimate
+          { std::string gs = lv_label_get_text(id(lbl_state)); // same sentence as the home status, while heating with the ready time
+            if (heating && eta > 0 && !id(g_door_open) && id(g_fault) == 0 && now.is_valid()) { ESPTime r = ESPTime::from_epoch_local(now.timestamp + eta * 60);
+              snprintf(b, sizeof b, "Nahřívá se · připraveno v %02d:%02d", r.hour, r.minute); gs = b; }
             text(id(gr_state), gs.c_str()); }
           lv_obj_set_style_text_color(id(gr_state), lv_obj_get_style_text_color(id(lbl_state), LV_PART_MAIN), LV_PART_MAIN);
           lv_obj_set_style_bg_color(id(gr_dot), lv_obj_get_style_bg_color(id(dot_state), LV_PART_MAIN), LV_PART_MAIN);
@@ -563,7 +595,7 @@ script:
           const bool post = now.is_valid() && id(g_ctl) && !id(g_on) && id(g_fault) == 0 && id(g_td_end) &&
                             now.timestamp - id(g_td_end) < 3 * 3600 && id(g_td_n) > 0;
           hidden(id(idle_post), !post);
-          hidden(id(idle_big), post); hidden(id(idle_sub), post); hidden(id(idle_env), post);
+          hidden(id(idle_row), post || id(g_fault) > 0 || (!id(g_ctl) && millis() >= 20000)); hidden(id(idle_sub), post); hidden(id(idle_env), post);
           if (post) { hidden(id(idle_hdr), true); hidden(id(idle_bar), true); hidden(id(idle_eta), true); }
           if (!post) return;
           hidden(id(idle_title), true);
@@ -595,7 +627,7 @@ script:
             snprintf(b, sizeof b, "min %.1f · max %.1f °C", id(ha_omin).state, id(ha_omax).state);   // HA record helpers, not today only comma(b); text(id(ip_s2), b);
           } else text(id(ip_s2), "");
 
-  - id: idle_enter                      # idle screen (+ dimmed): 45 s without touch, or a tap on the header clock
+  - id: idle_enter                      # idle screen (+ dimmed to cfg_idle_pct): cfg_idle_s without touch, or a tap on the header clock
     then:
       - lvgl.widget.show: idle_screen
       - if:
@@ -603,7 +635,7 @@ script:
           then:
             - light.turn_on:
                 id: backlight
-                brightness: !lambda 'return std::min(0.35f, id(g_bright) / 100.0f);'
+                brightness: !lambda 'return std::min(id(cfg_idle_pct).state, (float) id(g_bright)) / 100.0f;'
 
   - id: diag_refresh                    # Diagnostika: one sub-tab at a time, 3 cards x 8 rows or the log
     then:
@@ -790,11 +822,8 @@ script:
       - lvgl.widget.hide: idle_screen
       - lambda: |-
           id(g_dlg) = 3;
-          lv_label_set_text(id(dlg_t), msg.c_str());
-          lv_label_set_text(id(dlg_m), "Zkontrolujte místo úniku a zavřete vodu.");
-          lv_label_set_text(id(dlg_yes_l), "Rozumím");
-          sui::hidden(id(dlg_no), true); lv_obj_set_x(id(dlg_yes), 184);
-      - lvgl.widget.show: dlg
+          lv_label_set_text(id(leak_t), msg.c_str());
+      - lvgl.widget.show: leak
       - light.turn_on: {id: backlight, brightness: 1.0}
 
   - id: go_home
@@ -822,8 +851,8 @@ script:
     then:
       - lambda: |-
           if (!id(g_ctl)) { id(show_banner).execute(std::string("Řídicí jednotka nepřipojena"), ${c_err}); return; }
-          static const char *PN[4] = {"Finská", "Klasická", "Jemná", "Bio"};
-          static const int PT[4] = {90, 80, 65, 55}, PL[4] = {120, 180, 180, 120};
+          const char *const *PN = sauna::PROG_NAME;
+          const int *PT = sauna::PROG_T, *PL = sauna::PROG_L;
           if (id(g_on)) { id(g_u_p) = id(g_prog); id(g_u_t) = id(g_target); id(g_u_l) = id(g_len_min); id(g_undo) = 2; }
           id(g_prog) = p; id(g_target) = PT[p]; id(g_len_min) = PL[p];     // the controller confirms within ~2 s
           if (id(g_on)) id(undo_banner).execute(std::string("Program ") + PN[p] + " nastaven");
@@ -837,6 +866,9 @@ script:
       - lambda: |-
           if (id(g_on)) return;
           if (!id(g_ctl)) { id(show_banner).execute(std::string("Plánované zapnutí nelze – řídicí jednotka nepřipojena"), ${c_err}); return; }
+          const int *PT_ = sauna::PROG_T, *PL_ = sauna::PROG_L;
+          const int pp = std::max(0, std::min(3, id(g_plan_p) < 0 ? id(g_prog) : id(g_plan_p)));
+          id(g_prog) = pp; id(g_target) = PT_[pp]; id(g_len_min) = PL_[pp];
           id(g_req_src) = 1;
           id(g_on) = true; id(g_ready) = false;                 // light: the controller switches it on if it starts
           id(show_banner).execute(why, ${c_acc});
@@ -845,14 +877,27 @@ script:
   - id: plan_toggle
     then:
       - lambda: |-
-          if (id(g_plan_on)) { id(g_plan_on) = false; id(show_banner).execute(std::string("Plán zrušen"), ${c_t3}); }
-          else {
+          if (!id(g_ctl)) { id(show_banner).execute(std::string("Řídicí jednotka nepřipojena"), ${c_err}); return; }
+          if (id(g_plan_on)) {                              // the controller confirms within ~2 s (plan_sync)
+            id(g_plan_req) = sauna::plan_pack(false, id(g_plan_p), id(g_plan_min)); id(g_plan_on) = false;
+            id(show_banner).execute(std::string("Plán zrušen"), ${c_t3});
+          } else {
             auto now = id(ha_time).now().is_valid() ? id(ha_time).now() : id(sntp_time).now();
             if (!now.is_valid()) { id(show_banner).execute(std::string("Čas není známý – připojte displej k Wi-Fi"), ${c_err}); return; }
+            const int *PT_ = sauna::PROG_T;
+            const int pp = std::max(0, std::min(3, id(g_plan_p) < 0 ? id(g_prog) : id(g_plan_p)));
+            const int heat = sui::heat_min(PT_[pp], id(g_temp)), left = (id(g_plan_min) - now.hour * 60 - now.minute + 1440) % 1440;
+            if (left > 0 && left < heat) {
+              if (id(g_on)) { id(show_banner).execute(std::string("Sauna už je zapnutá"), ${c_t3}); return; }
+              char b[72]; ESPTime r = ESPTime::from_epoch_local(now.timestamp + heat * 60);
+              snprintf(b, sizeof b, "Zapnuto · připraveno asi v %02d:%02d", r.hour, r.minute);
+              id(plan_start).execute(std::string(b)); id(go_home).execute(); return;
+            }
             uint32_t midnight = now.timestamp - (now.hour * 3600 + now.minute * 60 + now.second);
             uint32_t at = midnight + id(g_plan_min) * 60;
             if (at <= now.timestamp) at += 86400;
-            id(g_plan_at) = at; id(g_plan_on) = true;
+            id(g_plan_p) = pp; id(g_plan_at) = at; id(g_plan_on) = true;
+            id(g_plan_req) = sauna::plan_pack(true, pp, id(g_plan_min));   // the controller starts it, also without the panel
             id(show_banner).execute(std::string("Plán uložen"), ${c_ok});
           }
       - script.execute: plan_refresh
@@ -862,24 +907,34 @@ script:
       - lambda: |-
           using namespace sui;
           char b[96];
-          static const char *PN[4] = {"Finská", "Klasická", "Jemná", "Bio"};
+          const char *const *PN = sauna::PROG_NAME;
           static const char *DN[7] = {"PONDĚLÍ", "ÚTERÝ", "STŘEDA", "ČTVRTEK", "PÁTEK", "SOBOTA", "NEDĚLE"};
           auto now = id(ha_time).now().is_valid() ? id(ha_time).now() : id(sntp_time).now();
-          const int heat = heat_min(id(g_target), id(g_temp)), pg = std::max(0, std::min(3, id(g_prog)));
-          static const int PT_[4] = {90, 80, 65, 55}, PL_[4] = {120, 180, 180, 120};
-          const char *pname = id(g_target) != PT_[pg] || id(g_len_min) != PL_[pg] ? "Vlastní" : PN[pg];
+          const int *PT_ = sauna::PROG_T, *PL_ = sauna::PROG_L;
+          const int pp = std::max(0, std::min(3, id(g_plan_p) < 0 ? id(g_prog) : id(g_plan_p)));
+          const int heat = heat_min(PT_[pp], id(g_temp));
+          lv_obj_t *pb[4] = {id(pl_b0), id(pl_b1), id(pl_b2), id(pl_b3)};
+          for (int i = 0; i < 4; i++) border(pb[i], i == pp ? ${c_acc} : ${c_s2}, 3);
           snprintf(b, sizeof b, "%02d:%02d", id(g_plan_min) / 60, id(g_plan_min) % 60); text(id(lbl_plan_time), b);
+          const int left = now.is_valid() ? (id(g_plan_min) - now.hour * 60 - now.minute + 1440) % 1440 : 0;
+          const bool late = !id(g_plan_on) && left > 0 && left < heat;      // cannot be ready by then
+          fg(id(lbl_plan_info), late && !id(g_on) ? ${c_warn} : ${c_t2});
           if (!now.is_valid()) text(id(lbl_plan_info), "Čas není známý – připojte Wi-Fi");
+          else if (late && id(g_on)) text(id(lbl_plan_info), "Sauna už je zapnutá");
+          else if (late) { ESPTime r = ESPTime::from_epoch_local(now.timestamp + heat * 60);
+                           snprintf(b, sizeof b, "Zapne se hned · hotovo asi v %02d:%02d", r.hour, r.minute); text(id(lbl_plan_info), b); }
           else {
             const int nowm = now.hour * 60 + now.minute;
             const int st = ((id(g_plan_min) - heat) % 1440 + 1440) % 1440;
             if (id(g_plan_on)) {
               ESPTime r = ESPTime::from_epoch_local(id(g_plan_at));
-              snprintf(b, sizeof b, "Naplánováno %s · zapne se v %02d:%02d", r.day_of_year == now.day_of_year ? "dnes" : "zítra", st / 60, st % 60);
-            } else snprintf(b, sizeof b, "%s · %s · zapne se v %02d:%02d", id(g_plan_min) <= nowm ? "Zítra" : "Dnes", pname, st / 60, st % 60);
+              const int dd = (int) ((id(g_plan_at) - (now.timestamp - (now.hour * 3600 + now.minute * 60 + now.second))) / 86400);
+              char dw[16]; if (dd <= 0) snprintf(dw, sizeof dw, "dnes"); else if (dd == 1) snprintf(dw, sizeof dw, "zítra"); else snprintf(dw, sizeof dw, "%d. %d.", r.day_of_month, r.month);
+              snprintf(b, sizeof b, "Naplánováno %s · zapne se v %02d:%02d", dw, st / 60, st % 60);
+            } else snprintf(b, sizeof b, "%s · zapne se v %02d:%02d · délka %d h", id(g_plan_min) <= nowm ? "Zítra" : "Dnes", st / 60, st % 60, PL_[pp] / 60);
             text(id(lbl_plan_info), b);
           }
-          text(id(lbl_plan_btn), id(g_plan_on) ? "Zrušit plán" : "Naplánovat");
+          text(id(lbl_plan_btn), id(g_plan_on) ? "Zrušit plán" : (late && !id(g_on) ? "Zapnout hned" : "Naplánovat"));
           bg(id(btn_plan), id(g_plan_on) ? ${c_s2} : ${c_acc});
           fg(id(lbl_plan_btn), id(g_plan_on) ? ${c_t1} : ${c_on_acc});
           // weekly plan: read-only list + plan on/off
@@ -993,7 +1048,9 @@ sensor:
           if (std::isnan(x)) return;
           static int last = -1; const int v = (int) x, seq = v >> 16, code = (v >> 8) & 255, a = v & 255;
           if (seq == last || seq == 0) return;
+          const bool fresh = last != -1;                // the first one seen after a panel boot is old: log only
           last = seq;
+          if (fresh && code == 14) id(show_banner).execute(std::string(a ? "Jednorázový plán propadl – řídicí jednotka byla vypnutá" : "Plánované zapnutí"), a ? ${c_warn} : ${c_acc});
           static const char *FT[7] = {"", "čidlo teploty", "přehřátí", "teplota neroste", "tepelná pojistka", "relé nevypnulo", "výpadek fáze"};
           static const char *SW[4] = {"", "čas vypršel", "limit 6 h", "dveře 10 min otevřené"};
           static const char *TR[5] = {"konec", "světlo", "L1", "L2", "L3"};
@@ -1012,6 +1069,7 @@ sensor:
             case 11: ESP_LOGI("rj", "Start řídicí jednotky · %s", RR[std::min(a, 10)]); break;
             case 12: ESP_LOGI("rj", "Týdenní plán · start (den %d)", a + 1); break;
             case 13: ESP_LOGI("rj", "ŘJ: spojení s panelem %s", a ? "obnoveno" : "ztraceno"); break;
+            case 14: ESP_LOGI("rj", "Jednorázový plán · %s", a ? "propadl (ŘJ byla vypnutá)" : "start"); break;
             default: ESP_LOGI("rj", "událost %d / %d", code, a);
           }
   - {platform: homeassistant, id: ha_omin, entity_id: input_number.venku_nejnizsi, internal: true}
@@ -1060,11 +1118,11 @@ lvgl:
       text_color: "${c_t3}"
       text_letter_space: 1
   on_idle:
-    - timeout: 45s
+    - timeout: !lambda 'return (uint32_t) (id(cfg_idle_s).state * 1000);'   # HA setting "Ztlumení po"
       then:
         - script.execute: idle_enter
 
-    - timeout: 300s
+    - timeout: !lambda 'return (uint32_t) (id(cfg_home_s).state * 1000);'   # HA setting "Návrat na úvod po"
       then:
         - script.execute: go_home
 
@@ -1082,7 +1140,7 @@ lvgl:
           bg_color: "${c_bg}"
           scrollable: false
           widgets:
-            - obj: {x: 0, y: 76, width: 800, height: 1, radius: 0, border_width: 0, bg_color: "${c_s2}"}
+            - obj: {x: 0, y: 76, width: 800, height: 1, radius: 0, border_width: 0, bg_color: "${c_s2}", scrollable: false}
             - button:
                 id: tab0
                 x: 24
@@ -1103,7 +1161,7 @@ lvgl:
                       widgets:
                         - label: {id: tab0_i, text: "\U000F06A1", text_font: i_tab, text_color: "${c_t3}"}
                         - label: {id: tab0_l, text: "Sauna", text_font: f_tab, text_color: "${c_t3}"}
-                  - obj: {id: tab0_u, align: BOTTOM_MID, y: -1, width: 60, height: 4, radius: 2, border_width: 0, bg_color: "${c_acc}", hidden: true}
+                  - obj: {id: tab0_u, align: BOTTOM_MID, y: -1, width: 60, height: 4, radius: 2, border_width: 0, bg_color: "${c_acc}", hidden: true, scrollable: false}
                 on_click:
                   - lvgl.page.show: page_home
                   - script.execute: {id: nav, idx: 0}
@@ -1127,7 +1185,7 @@ lvgl:
                       widgets:
                         - label: {id: tab1_i, text: "\U000F0279", text_font: i_tab, text_color: "${c_t3}"}
                         - label: {id: tab1_l, text: "Programy", text_font: f_tab, text_color: "${c_t3}"}
-                  - obj: {id: tab1_u, align: BOTTOM_MID, y: -1, width: 60, height: 4, radius: 2, border_width: 0, bg_color: "${c_acc}", hidden: true}
+                  - obj: {id: tab1_u, align: BOTTOM_MID, y: -1, width: 60, height: 4, radius: 2, border_width: 0, bg_color: "${c_acc}", hidden: true, scrollable: false}
                 on_click:
                   - lvgl.page.show: page_prog
                   - script.execute: {id: nav, idx: 1}
@@ -1151,7 +1209,7 @@ lvgl:
                       widgets:
                         - label: {id: tab2_i, text: "\U000F00F0", text_font: i_tab, text_color: "${c_t3}"}
                         - label: {id: tab2_l, text: "Plán", text_font: f_tab, text_color: "${c_t3}"}
-                  - obj: {id: tab2_u, align: BOTTOM_MID, y: -1, width: 60, height: 4, radius: 2, border_width: 0, bg_color: "${c_acc}", hidden: true}
+                  - obj: {id: tab2_u, align: BOTTOM_MID, y: -1, width: 60, height: 4, radius: 2, border_width: 0, bg_color: "${c_acc}", hidden: true, scrollable: false}
                 on_click:
                   - lvgl.page.show: page_plan
                   - script.execute: {id: nav, idx: 2}
@@ -1175,7 +1233,7 @@ lvgl:
                       widgets:
                         - label: {id: tab3_i, text: "\U000F0128", text_font: i_tab, text_color: "${c_t3}"}
                         - label: {id: tab3_l, text: "Statistiky", text_font: f_tab, text_color: "${c_t3}"}
-                  - obj: {id: tab3_u, align: BOTTOM_MID, y: -1, width: 60, height: 4, radius: 2, border_width: 0, bg_color: "${c_acc}", hidden: true}
+                  - obj: {id: tab3_u, align: BOTTOM_MID, y: -1, width: 60, height: 4, radius: 2, border_width: 0, bg_color: "${c_acc}", hidden: true, scrollable: false}
                 on_click:
                   - lvgl.page.show: page_stat
                   - script.execute: {id: nav, idx: 7}
@@ -1199,7 +1257,7 @@ lvgl:
                       widgets:
                         - label: {id: tab4_i, text: "\U000F08BB", text_font: i_tab, text_color: "${c_t3}"}
                         - label: {id: tab4_l, text: "Nastavení", text_font: f_tab, text_color: "${c_t3}"}
-                  - obj: {id: tab4_u, align: BOTTOM_MID, y: -1, width: 60, height: 4, radius: 2, border_width: 0, bg_color: "${c_acc}", hidden: true}
+                  - obj: {id: tab4_u, align: BOTTOM_MID, y: -1, width: 60, height: 4, radius: 2, border_width: 0, bg_color: "${c_acc}", hidden: true, scrollable: false}
                 on_click:
                   - lvgl.page.show: page_set
                   - script.execute: {id: nav, idx: 3}
@@ -1243,10 +1301,24 @@ lvgl:
                 clickable: false
                 scrollable: false
                 widgets:
-                  - obj: {id: idle_dot, x: 40, y: 40, width: 16, height: 16, radius: 8, border_width: 0, bg_color: "${c_acc}", clickable: false}
+                  - obj: {id: idle_dot, x: 40, y: 40, width: 16, height: 16, radius: 8, border_width: 0, bg_color: "${c_acc}", clickable: false, scrollable: false}
                   - label: {id: idle_word, x: 68, y: 30, text: "", text_font: f_h2}
                   - label: {id: idle_clk, align: TOP_RIGHT, x: -40, y: 28, text: "--:--", text_font: f_clock}
-            - label: {id: idle_big, align: CENTER, y: -30, text: "--:--", text_font: f_idle}
+            - obj:
+                id: idle_row
+                align: CENTER
+                y: -30
+                width: 800
+                height: 182
+                bg_opa: TRANSP
+                border_width: 0
+                pad_all: 0
+                scrollable: false
+                clickable: false
+                layout: {type: flex, flex_flow: ROW, flex_align_main: CENTER, flex_align_cross: START, flex_align_track: START, pad_column: 14}
+                widgets:
+                  - label: {id: idle_big, text: "--:--", text_font: f_idle}
+                  - label: {id: idle_tgt, text: "", text_font: f_itgt, text_color: "${c_t4}", pad_top: 63, hidden: true}
             # progress to the target (same meaning as on home), centred under the temperature
             - obj:
                 id: idle_bar
@@ -1259,16 +1331,34 @@ lvgl:
                 clickable: false
                 scrollable: false
                 widgets:
-                  - obj: {x: 0, y: 0, width: 560, height: 14, radius: 7, border_width: 0, bg_color: "${c_s1}", clickable: false}
-                  - obj: {id: idle_fill, x: 0, y: 0, width: 14, height: 14, radius: 7, border_width: 0, bg_color: "${c_acc}", clickable: false}
-            - label: {id: idle_eta, align: TOP_MID, y: 290, hidden: true, text: "", text_font: f_main}
+                  - obj: {x: 0, y: 0, width: 560, height: 14, radius: 7, border_width: 0, bg_color: "${c_s1}", clickable: false, scrollable: false}
+                  - obj: {id: idle_fill, x: 0, y: 0, width: 14, height: 14, radius: 7, border_width: 0, bg_color: "${c_acc}", clickable: false, scrollable: false}
+            - obj:
+                id: idle_band
+                hidden: true
+                x: 0
+                y: 0
+                width: 800
+                height: 80
+                radius: 0
+                border_width: 0
+                pad_all: 0
+                bg_color: "${c_ok}"
+                clickable: false
+                scrollable: false
+                widgets:
+                  - label: {x: 40, y: 15, text: "Připraveno", text_font: f_band, text_color: "${c_on_acc}"}
+                  - label: {id: idle_bclk, align: TOP_RIGHT, x: -40, y: 20, text: "--:--", text_font: f_clock, text_color: "${c_on_acc}"}
+            - label: {id: idle_ft, align: TOP_MID, y: 160, width: 780, text_align: CENTER, long_mode: WRAP, hidden: true, text: "", text_font: f_alert, text_color: "${c_err}"}
+            - label: {id: idle_fm, align: TOP_MID, y: 252, hidden: true, text: "", text_font: f_h2}
+            - label: {id: idle_eta, align: TOP_MID, y: 284, hidden: true, text: "", text_font: f_main}
             - label: {id: idle_sub, align: TOP_MID, y: 310, text: "", text_font: f_bodyb, styles: t2}
             # fixed slots (not one centred sentence): a changing value or door state must not shift the others
             - obj:
                 id: idle_env
                 styles: clear
                 x: 40
-                y: 380
+                y: 396
                 width: 720
                 height: 60
                 clickable: false
@@ -1318,10 +1408,10 @@ lvgl:
                       clickable: false
                       widgets:
                         - label: {x: 20, y: 20, text: "MÍSTNOST", styles: cap}
-                        - obj: {id: ip_d0, x: 20, y: 56, width: 12, height: 12, radius: 6, border_width: 0, bg_color: "${c_t3}"}
+                        - obj: {id: ip_d0, x: 20, y: 56, width: 12, height: 12, radius: 6, border_width: 0, bg_color: "${c_t3}", scrollable: false}
                         - label: {id: ip_h0, x: 42, y: 47, width: 218, long_mode: DOT, text: "", text_font: f_st}
                         - label: {id: ip_s0, x: 20, y: 85, width: 240, long_mode: DOT, text: "", text_font: f_cap, styles: t2}
-                        - obj: {x: 20, y: 186, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+                        - obj: {x: 20, y: 186, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
                         - label: {x: 20, y: 206, text: "VENKU", styles: cap}
                         - label: {id: ip_h2, x: 20, y: 233, width: 240, long_mode: DOT, text: "", text_font: f_st}
                         - label: {id: ip_s2, x: 20, y: 271, width: 240, long_mode: DOT, text: "", text_font: f_cap, styles: t2}
@@ -1342,7 +1432,7 @@ lvgl:
           on_click:
             - lvgl.widget.hide: banner
           widgets:
-            - obj: {id: banner_dot, align: LEFT_MID, x: 22, width: 14, height: 14, radius: 7, border_width: 0, bg_color: "${c_ok}"}
+            - obj: {id: banner_dot, align: LEFT_MID, x: 22, width: 14, height: 14, radius: 7, border_width: 0, bg_color: "${c_ok}", scrollable: false}
             - label: {id: banner_lbl, align: LEFT_MID, x: 50, width: 700, long_mode: WRAP, text: "", text_font: f_bodyb, text_color: 0xFEFEFE}
             - button:
                 id: banner_undo
@@ -1414,6 +1504,35 @@ lvgl:
                             if (a == 1) { id(g_cabin_req) = true; id(plan_toggle).execute(); }
                             else if (a == 2) { id(g_cabin_req) = true; id(g_wk_on) = true; id(plan_refresh).execute(); }
                         - lvgl.widget.hide: dlg
+      # ---- water leak: full-screen alarm, stays until acknowledged
+      - obj:
+          id: leak
+          hidden: true
+          x: 0
+          y: 0
+          width: 800
+          height: 480
+          radius: 0
+          border_width: 0
+          pad_all: 0
+          bg_color: "${c_err}"
+          scrollable: false
+          widgets:
+            - label: {align: TOP_MID, y: 48, text: "\U000F0026", text_font: i_alert, text_color: "${c_on_acc}"}
+            - label: {id: leak_t, align: TOP_MID, y: 162, width: 780, text_align: CENTER, long_mode: WRAP, text: "", text_font: f_alert, text_color: "${c_on_acc}"}
+            - label: {align: TOP_MID, y: 250, text: "Zkontrolujte místo úniku a zavřete vodu.", text_font: f_h2, text_color: "${c_on_acc}"}
+            - button:
+                x: 220
+                y: 346
+                width: 360
+                height: 88
+                radius: 14
+                bg_color: "${c_on_acc}"
+                widgets:
+                  - label: {align: CENTER, text: "Rozumím", text_font: f_main, text_color: "${c_err}"}
+                on_click:
+                  - lambda: 'id(g_dlg) = 0;'
+                  - lvgl.widget.hide: leak
       # ---- display off: 5 s countdown, then a black screen that wakes on a tap
       - obj:
           id: off_cnt
@@ -1586,13 +1705,13 @@ lvgl:
     - id: page_home
       scrollable: false
       widgets:
-        - obj: {id: dot_state, x: 24, y: 98, width: 14, height: 14, radius: 7, border_width: 0, bg_color: "${c_t3}"}
+        - obj: {id: dot_state, x: 24, y: 98, width: 14, height: 14, radius: 7, border_width: 0, bg_color: "${c_t3}", scrollable: false}
         - label: {id: lbl_state, x: 48, y: 92, width: 428, height: 30, long_mode: DOT, text: "", text_font: f_st}
         - obj:
             styles: clear
             x: 16                # the 168 px digits carry ~8 px side bearing: glyph edge lands on 24
             y: 118
-            width: 460
+            width: 474
             height: 180
             scrollable: false
             on_click:            # tap the temperature: session graph
@@ -1601,11 +1720,11 @@ lvgl:
             layout: {type: flex, flex_flow: ROW, flex_align_main: START, flex_align_cross: START, flex_align_track: START, pad_column: 8}
             widgets:
               - label: {id: lbl_temp, text: "--", text_font: f_temp}
-              - label: {id: lbl_degc, text: "°C", text_font: f_degc, styles: t3, pad_top: 34}
-              - label: {id: lbl_tgt, text: "", text_font: f_tgt, styles: t3, pad_top: 118}   # target as a fraction, on the digits' baseline
+              - label: {id: lbl_tgt, text: "", text_font: f_tgt, text_color: "${c_t4}", pad_top: 102}   # target as a fraction with the shared unit, on the digits' baseline
+        - label: {id: lbl_degc, x: 361, y: 152, text: "°C", text_font: f_degc, text_color: "${c_t4}", hidden: true}   # 100 °C and above: unit above "/100"
         - label: {id: lbl_sub, x: 24, y: 306, text: "", text_font: f_bodyb, styles: t2}
-        - obj: {x: 24, y: 350, width: 452, height: 12, radius: 6, border_width: 0, bg_color: "${c_s1}"}
-        - obj: {id: track_fill, x: 24, y: 350, width: 12, height: 12, radius: 6, border_width: 0, bg_color: "${c_s2}"}
+        - obj: {x: 24, y: 350, width: 452, height: 12, radius: 6, border_width: 0, bg_color: "${c_s1}", scrollable: false}
+        - obj: {id: track_fill, x: 24, y: 350, width: 12, height: 12, radius: 6, border_width: 0, bg_color: "${c_s2}", scrollable: false}
         # light: big toggle (orange when on)
         - button:
             id: btn_light
@@ -1680,13 +1799,14 @@ lvgl:
             widgets:
               - label: {align: TOP_MID, y: 16, text: "TEPLOTA", styles: cap}
               - button:
+                  id: st_b0
                   x: 16
                   y: 47
                   width: 64
                   height: 64
                   radius: 14
                   widgets:
-                    - label: {align: CENTER, text: "\U000F0374", text_font: i_btn}
+                    - label: {id: st_l0, align: CENTER, text: "\U000F0374", text_font: i_btn}
                   on_short_click:
                     - script.execute: {id: tgt_step, d: -1, hold: false}
                   on_long_press:
@@ -1695,13 +1815,14 @@ lvgl:
                   on_long_press_repeat:
                     - script.execute: {id: tgt_step, d: -1, hold: true}
               - button:
+                  id: st_b1
                   x: 200
                   y: 47
                   width: 64
                   height: 64
                   radius: 14
                   widgets:
-                    - label: {align: CENTER, text: "\U000F0415", text_font: i_btn}
+                    - label: {id: st_l1, align: CENTER, text: "\U000F0415", text_font: i_btn}
                   on_short_click:
                     - script.execute: {id: tgt_step, d: 1, hold: false}
                   on_long_press:
@@ -1710,16 +1831,17 @@ lvgl:
                   on_long_press_repeat:
                     - script.execute: {id: tgt_step, d: 1, hold: true}
               - label: {id: lbl_target, align: TOP_MID, y: 58, text: "90 °C", text_font: f_val}
-              - obj: {x: 16, y: 127, width: 248, height: 2, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 16, y: 127, width: 248, height: 2, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {id: lbl_len_cap, align: TOP_MID, y: 144, text: "DÉLKA", styles: cap}
               - button:
+                  id: st_b2
                   x: 16
                   y: 175
                   width: 64
                   height: 64
                   radius: 14
                   widgets:
-                    - label: {align: CENTER, text: "\U000F0374", text_font: i_btn}
+                    - label: {id: st_l2, align: CENTER, text: "\U000F0374", text_font: i_btn}
                   on_short_click:
                     - lambda: "if (!id(g_ctl)) { id(show_banner).execute(std::string(\"Řídicí jednotka nepřipojena\"), ${c_err}); return; } const int o = id(g_len_min); id(g_len_min) = std::max(id(g_on) ? 15 : 30, o - 15); if (id(g_on)) id(g_left_s) = std::max(60.0f, id(g_left_s) + (id(g_len_min) - o) * 60);"
                     - script.execute: ui_refresh
@@ -1734,13 +1856,14 @@ lvgl:
                         - lambda: "if (!id(g_ctl)) { id(show_banner).execute(std::string(\"Řídicí jednotka nepřipojena\"), ${c_err}); return; } const int o = id(g_len_min); id(g_len_min) = std::max(id(g_on) ? 15 : 30, o - 15); if (id(g_on)) id(g_left_s) = std::max(60.0f, id(g_left_s) + (id(g_len_min) - o) * 60);"
                         - script.execute: ui_refresh
               - button:
+                  id: st_b3
                   x: 200
                   y: 175
                   width: 64
                   height: 64
                   radius: 14
                   widgets:
-                    - label: {align: CENTER, text: "\U000F0415", text_font: i_btn}
+                    - label: {id: st_l3, align: CENTER, text: "\U000F0415", text_font: i_btn}
                   on_short_click:
                     - lambda: "if (!id(g_ctl)) { id(show_banner).execute(std::string(\"Řídicí jednotka nepřipojena\"), ${c_err}); return; } const int o = id(g_len_min); id(g_len_min) = std::min(300, o + 15); if (id(g_on)) id(g_left_s) += (id(g_len_min) - o) * 60;"
                     - script.execute: ui_refresh
@@ -1772,11 +1895,11 @@ lvgl:
             border_width: 3
             on_click: [script.execute: {id: set_prog, p: 0}]
             widgets:
-              - obj: {x: 20, y: 20, width: 72, height: 72, radius: 16, border_width: 0, bg_color: "${c_bg}", scrollable: false, clickable: false, widgets: [label: {align: CENTER, text: "\U000F0238", text_font: i_prog, text_color: "${c_ic1}"}]}
-              - label: {x: 112, y: 22, text: "Finská", text_font: f_h2}
-              - label: {x: 112, y: 62, text: "90 °C · 2 h", text_font: f_bodyb, styles: t2}
-              - label: {x: 20, y: 129, width: 326, long_mode: DOT, text: "Suchý žár, pro zkušené", styles: t2}
-              - label: {id: pk0, align: TOP_RIGHT, x: -20, y: 20, text: "\U000F012C", text_font: i_btn, text_color: "${c_acc}"}
+              - obj: {x: 17, y: 17, width: 72, height: 72, radius: 16, border_width: 0, bg_color: "${c_bg}", scrollable: false, clickable: false, widgets: [label: {align: CENTER, text: "\U000F0238", text_font: i_prog, text_color: "${c_ic1}"}]}
+              - label: {x: 109, y: 19, text: "Finská", text_font: f_h2}
+              - label: {x: 109, y: 59, text: "90 °C · 2 h", text_font: f_bodyb, styles: t2}
+              - label: {x: 17, y: 126, width: 326, long_mode: DOT, text: "Suchý žár, pro zkušené", styles: t2}
+              - label: {id: pk0, align: TOP_RIGHT, x: -17, y: 17, text: "\U000F012C", text_font: i_btn, text_color: "${c_acc}"}
         - button:
             id: pc1
             styles: surface
@@ -1785,15 +1908,15 @@ lvgl:
             width: 366
             height: 176
             radius: 18
-            border_color: "${c_acc}"
-            border_width: 0
+            border_color: "${c_s1}"
+            border_width: 3
             on_click: [script.execute: {id: set_prog, p: 1}]
             widgets:
-              - obj: {x: 20, y: 20, width: 72, height: 72, radius: 16, border_width: 0, bg_color: "${c_bg}", scrollable: false, clickable: false, widgets: [label: {align: CENTER, text: "\U000F1319", text_font: i_prog, text_color: "${c_ic2}"}]}
-              - label: {x: 112, y: 22, text: "Klasická", text_font: f_h2}
-              - label: {x: 112, y: 62, text: "80 °C · 3 h", text_font: f_bodyb, styles: t2}
-              - label: {x: 20, y: 129, width: 326, long_mode: DOT, text: "S poléváním kamenů", styles: t2}
-              - label: {id: pk1, align: TOP_RIGHT, x: -20, y: 20, text: "\U000F012C", text_font: i_btn, text_color: "${c_acc}", hidden: true}
+              - obj: {x: 17, y: 17, width: 72, height: 72, radius: 16, border_width: 0, bg_color: "${c_bg}", scrollable: false, clickable: false, widgets: [label: {align: CENTER, text: "\U000F1319", text_font: i_prog, text_color: "${c_ic2}"}]}
+              - label: {x: 109, y: 19, text: "Klasická", text_font: f_h2}
+              - label: {x: 109, y: 59, text: "80 °C · 3 h", text_font: f_bodyb, styles: t2}
+              - label: {x: 17, y: 126, width: 326, long_mode: DOT, text: "S poléváním kamenů", styles: t2}
+              - label: {id: pk1, align: TOP_RIGHT, x: -17, y: 17, text: "\U000F012C", text_font: i_btn, text_color: "${c_acc}", hidden: true}
         - button:
             id: pc2
             styles: surface
@@ -1802,15 +1925,15 @@ lvgl:
             width: 366
             height: 176
             radius: 18
-            border_color: "${c_acc}"
-            border_width: 0
+            border_color: "${c_s1}"
+            border_width: 3
             on_click: [script.execute: {id: set_prog, p: 2}]
             widgets:
-              - obj: {x: 20, y: 20, width: 72, height: 72, radius: 16, border_width: 0, bg_color: "${c_bg}", scrollable: false, clickable: false, widgets: [label: {align: CENTER, text: "\U000F09F0", text_font: i_prog, text_color: "${c_ic3}"}]}
-              - label: {x: 112, y: 22, text: "Jemná", text_font: f_h2}
-              - label: {x: 112, y: 62, text: "65 °C · 3 h", text_font: f_bodyb, styles: t2}
-              - label: {x: 20, y: 129, width: 326, long_mode: DOT, text: "Pro děti a seniory", styles: t2}
-              - label: {id: pk2, align: TOP_RIGHT, x: -20, y: 20, text: "\U000F012C", text_font: i_btn, text_color: "${c_acc}", hidden: true}
+              - obj: {x: 17, y: 17, width: 72, height: 72, radius: 16, border_width: 0, bg_color: "${c_bg}", scrollable: false, clickable: false, widgets: [label: {align: CENTER, text: "\U000F09F0", text_font: i_prog, text_color: "${c_ic3}"}]}
+              - label: {x: 109, y: 19, text: "Jemná", text_font: f_h2}
+              - label: {x: 109, y: 59, text: "65 °C · 3 h", text_font: f_bodyb, styles: t2}
+              - label: {x: 17, y: 126, width: 326, long_mode: DOT, text: "Pro děti a seniory", styles: t2}
+              - label: {id: pk2, align: TOP_RIGHT, x: -17, y: 17, text: "\U000F012C", text_font: i_btn, text_color: "${c_acc}", hidden: true}
         - button:
             id: pc3
             styles: surface
@@ -1819,15 +1942,15 @@ lvgl:
             width: 366
             height: 176
             radius: 18
-            border_color: "${c_acc}"
-            border_width: 0
+            border_color: "${c_s1}"
+            border_width: 3
             on_click: [script.execute: {id: set_prog, p: 3}]
             widgets:
-              - obj: {x: 20, y: 20, width: 72, height: 72, radius: 16, border_width: 0, bg_color: "${c_bg}", scrollable: false, clickable: false, widgets: [label: {align: CENTER, text: "\U000F0CD1", text_font: i_prog, text_color: "${c_ic4}"}]}
-              - label: {x: 112, y: 22, text: "Bio", text_font: f_h2}
-              - label: {x: 112, y: 62, text: "55 °C · 2 h", text_font: f_bodyb, styles: t2}
-              - label: {x: 20, y: 129, width: 326, long_mode: DOT, text: "Vlhká a šetrná", styles: t2}
-              - label: {id: pk3, align: TOP_RIGHT, x: -20, y: 20, text: "\U000F012C", text_font: i_btn, text_color: "${c_acc}", hidden: true}
+              - obj: {x: 17, y: 17, width: 72, height: 72, radius: 16, border_width: 0, bg_color: "${c_bg}", scrollable: false, clickable: false, widgets: [label: {align: CENTER, text: "\U000F0CD1", text_font: i_prog, text_color: "${c_ic4}"}]}
+              - label: {x: 109, y: 19, text: "Bio", text_font: f_h2}
+              - label: {x: 109, y: 59, text: "55 °C · 2 h", text_font: f_bodyb, styles: t2}
+              - label: {x: 17, y: 126, width: 326, long_mode: DOT, text: "Vlhká a šetrná", styles: t2}
+              - label: {id: pk3, align: TOP_RIGHT, x: -17, y: 17, text: "\U000F012C", text_font: i_btn, text_color: "${c_acc}", hidden: true}
 
     # ================================================================ PLÁN: one-off "ready at" + weekly plan (read-only here)
     - id: page_plan
@@ -1842,11 +1965,11 @@ lvgl:
             scrollable: false
             widgets:
               - label: {x: 20, y: 20, text: "PŘIPRAVIT NA ČAS", styles: cap}
-              - label: {id: lbl_plan_time, align: TOP_MID, y: 34, text: "19:00", text_font: f_timer}
+              - label: {id: lbl_plan_time, align: TOP_MID, y: 43, text: "19:00", text_font: f_ptime}
               - button:
-                  x: 66
-                  y: 166
-                  width: 64
+                  x: 20
+                  y: 46
+                  width: 56
                   height: 64
                   radius: 14
                   pad_all: 0
@@ -1866,9 +1989,9 @@ lvgl:
                         - lambda: 'if (id(g_plan_on)) { id(show_banner).execute(std::string("Plán je uložený – nejdřív ho zrušte"), ${c_t3}); return; } id(g_plan_min) = (id(g_plan_min) + 1440 + (-60)) % 1440;'
                         - script.execute: plan_refresh
               - button:
-                  x: 142
-                  y: 166
-                  width: 64
+                  x: 82
+                  y: 46
+                  width: 56
                   height: 64
                   radius: 14
                   pad_all: 0
@@ -1888,9 +2011,9 @@ lvgl:
                         - lambda: 'if (id(g_plan_on)) { id(show_banner).execute(std::string("Plán je uložený – nejdřív ho zrušte"), ${c_t3}); return; } id(g_plan_min) = (id(g_plan_min) + 1440 + (60)) % 1440;'
                         - script.execute: plan_refresh
               - button:
-                  x: 246
-                  y: 166
-                  width: 64
+                  x: 314
+                  y: 46
+                  width: 56
                   height: 64
                   radius: 14
                   pad_all: 0
@@ -1910,9 +2033,9 @@ lvgl:
                         - lambda: 'if (id(g_plan_on)) { id(show_banner).execute(std::string("Plán je uložený – nejdřív ho zrušte"), ${c_t3}); return; } id(g_plan_min) = (id(g_plan_min) + 1440 + (-15)) % 1440;'
                         - script.execute: plan_refresh
               - button:
-                  x: 322
-                  y: 166
-                  width: 64
+                  x: 376
+                  y: 46
+                  width: 56
                   height: 64
                   radius: 14
                   pad_all: 0
@@ -1931,6 +2054,72 @@ lvgl:
                         then:
                         - lambda: 'if (id(g_plan_on)) { id(show_banner).execute(std::string("Plán je uložený – nejdřív ho zrušte"), ${c_t3}); return; } id(g_plan_min) = (id(g_plan_min) + 1440 + (15)) % 1440;'
                         - script.execute: plan_refresh
+              - obj: {x: 20, y: 126, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
+              - label: {x: 20, y: 138, text: "PROGRAM", styles: cap}
+              - button:
+                  id: pl_b0
+                  x: 20
+                  y: 166
+                  width: 97
+                  height: 64
+                  radius: 14
+                  pad_all: 0
+                  border_width: 3
+                  border_color: "${c_s2}"
+                  widgets:
+                    - label: {align: TOP_MID, y: 3, text: "90 °C", text_font: f_ptgt}
+                    - label: {align: TOP_MID, y: 32, text: "Finská", text_font: f_cap, styles: t2}
+                  on_click:
+                    - lambda: 'if (id(g_plan_on)) { id(show_banner).execute(std::string("Plán je uložený – nejdřív ho zrušte"), ${c_t3}); return; } id(g_plan_p) = 0;'
+                    - script.execute: plan_refresh
+              - button:
+                  id: pl_b1
+                  x: 125
+                  y: 166
+                  width: 97
+                  height: 64
+                  radius: 14
+                  pad_all: 0
+                  border_width: 3
+                  border_color: "${c_s2}"
+                  widgets:
+                    - label: {align: TOP_MID, y: 3, text: "80 °C", text_font: f_ptgt}
+                    - label: {align: TOP_MID, y: 32, text: "Klasická", text_font: f_cap, styles: t2}
+                  on_click:
+                    - lambda: 'if (id(g_plan_on)) { id(show_banner).execute(std::string("Plán je uložený – nejdřív ho zrušte"), ${c_t3}); return; } id(g_plan_p) = 1;'
+                    - script.execute: plan_refresh
+              - button:
+                  id: pl_b2
+                  x: 230
+                  y: 166
+                  width: 97
+                  height: 64
+                  radius: 14
+                  pad_all: 0
+                  border_width: 3
+                  border_color: "${c_s2}"
+                  widgets:
+                    - label: {align: TOP_MID, y: 3, text: "65 °C", text_font: f_ptgt}
+                    - label: {align: TOP_MID, y: 32, text: "Jemná", text_font: f_cap, styles: t2}
+                  on_click:
+                    - lambda: 'if (id(g_plan_on)) { id(show_banner).execute(std::string("Plán je uložený – nejdřív ho zrušte"), ${c_t3}); return; } id(g_plan_p) = 2;'
+                    - script.execute: plan_refresh
+              - button:
+                  id: pl_b3
+                  x: 335
+                  y: 166
+                  width: 97
+                  height: 64
+                  radius: 14
+                  pad_all: 0
+                  border_width: 3
+                  border_color: "${c_s2}"
+                  widgets:
+                    - label: {align: TOP_MID, y: 3, text: "55 °C", text_font: f_ptgt}
+                    - label: {align: TOP_MID, y: 32, text: "Bio", text_font: f_cap, styles: t2}
+                  on_click:
+                    - lambda: 'if (id(g_plan_on)) { id(show_banner).execute(std::string("Plán je uložený – nejdřív ho zrušte"), ${c_t3}); return; } id(g_plan_p) = 3;'
+                    - script.execute: plan_refresh
               - label: {id: lbl_plan_info, x: 20, y: 246, width: 412, long_mode: DOT, text: "", styles: t2}
               - button:
                   id: btn_plan
@@ -1970,7 +2159,7 @@ lvgl:
                   scrollable: false
                   pad_all: 0
                   widgets:
-                    - obj: {id: sw_wk_k, x: 4, y: 4, width: 28, height: 28, radius: 14, border_width: 0, bg_color: 0xFEFEFE, clickable: false}
+                    - obj: {id: sw_wk_k, x: 4, y: 4, width: 28, height: 28, radius: 14, border_width: 0, bg_color: 0xFEFEFE, clickable: false, scrollable: false}
               - obj:
                   styles: clear
                   x: 120
@@ -1984,7 +2173,7 @@ lvgl:
                         if (id(g_wk_on)) { id(g_wk_on) = false; return; }
                         id(g_cabin_req) = true; id(g_wk_on) = true;
                     - script.execute: plan_refresh
-              - obj: {x: 20, y: 64, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 64, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {id: wd0, x: 20, y: 72, text: "Po", text_font: f_bodyb}
               - label: {id: wt0, align: TOP_RIGHT, x: -44, y: 73, text: "—"}
               - label: {align: TOP_RIGHT, x: -20, y: 72, text: "›", text_font: f_bodyb, styles: t3}
@@ -1999,7 +2188,7 @@ lvgl:
                     - lambda: 'id(g_wd) = 0;'
                     - lvgl.page.show: page_week
                     - script.execute: {id: nav, idx: 4}
-              - obj: {x: 20, y: 108, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 108, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {id: wd1, x: 20, y: 116, text: "Út", text_font: f_bodyb}
               - label: {id: wt1, align: TOP_RIGHT, x: -44, y: 117, text: "—"}
               - label: {align: TOP_RIGHT, x: -20, y: 116, text: "›", text_font: f_bodyb, styles: t3}
@@ -2014,7 +2203,7 @@ lvgl:
                     - lambda: 'id(g_wd) = 1;'
                     - lvgl.page.show: page_week
                     - script.execute: {id: nav, idx: 4}
-              - obj: {x: 20, y: 152, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 152, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {id: wd2, x: 20, y: 160, text: "St", text_font: f_bodyb}
               - label: {id: wt2, align: TOP_RIGHT, x: -44, y: 161, text: "—"}
               - label: {align: TOP_RIGHT, x: -20, y: 160, text: "›", text_font: f_bodyb, styles: t3}
@@ -2029,7 +2218,7 @@ lvgl:
                     - lambda: 'id(g_wd) = 2;'
                     - lvgl.page.show: page_week
                     - script.execute: {id: nav, idx: 4}
-              - obj: {x: 20, y: 196, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 196, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {id: wd3, x: 20, y: 204, text: "Čt", text_font: f_bodyb}
               - label: {id: wt3, align: TOP_RIGHT, x: -44, y: 205, text: "—"}
               - label: {align: TOP_RIGHT, x: -20, y: 204, text: "›", text_font: f_bodyb, styles: t3}
@@ -2044,7 +2233,7 @@ lvgl:
                     - lambda: 'id(g_wd) = 3;'
                     - lvgl.page.show: page_week
                     - script.execute: {id: nav, idx: 4}
-              - obj: {x: 20, y: 240, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 240, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {id: wd4, x: 20, y: 248, text: "Pá", text_font: f_bodyb}
               - label: {id: wt4, align: TOP_RIGHT, x: -44, y: 249, text: "—"}
               - label: {align: TOP_RIGHT, x: -20, y: 248, text: "›", text_font: f_bodyb, styles: t3}
@@ -2059,7 +2248,7 @@ lvgl:
                     - lambda: 'id(g_wd) = 4;'
                     - lvgl.page.show: page_week
                     - script.execute: {id: nav, idx: 4}
-              - obj: {x: 20, y: 284, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 284, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {id: wd5, x: 20, y: 292, text: "So", text_font: f_bodyb}
               - label: {id: wt5, align: TOP_RIGHT, x: -44, y: 293, text: "—"}
               - label: {align: TOP_RIGHT, x: -20, y: 292, text: "›", text_font: f_bodyb, styles: t3}
@@ -2074,7 +2263,7 @@ lvgl:
                     - lambda: 'id(g_wd) = 5;'
                     - lvgl.page.show: page_week
                     - script.execute: {id: nav, idx: 4}
-              - obj: {x: 20, y: 328, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 328, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {id: wd6, x: 20, y: 336, text: "Ne", text_font: f_bodyb}
               - label: {id: wt6, align: TOP_RIGHT, x: -44, y: 337, text: "—"}
               - label: {align: TOP_RIGHT, x: -20, y: 336, text: "›", text_font: f_bodyb, styles: t3}
@@ -2235,7 +2424,7 @@ lvgl:
                   scrollable: false
                   pad_all: 0
                   widgets:
-                    - obj: {id: sw_wd_k, x: 4, y: 4, width: 28, height: 28, radius: 14, border_width: 0, bg_color: 0xFEFEFE, clickable: false}
+                    - obj: {id: sw_wd_k, x: 4, y: 4, width: 28, height: 28, radius: 14, border_width: 0, bg_color: 0xFEFEFE, clickable: false, scrollable: false}
               - obj:
                   styles: clear
                   x: 232
@@ -2408,22 +2597,22 @@ lvgl:
               - label: {x: 20, y: 20, text: "STAV", styles: cap}
               - label: {x: 20, y: 56, text: "Řídicí jednotka", styles: t2}
               - label: {id: dv0, align: TOP_RIGHT, x: -20, y: 56, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 92, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 92, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 100, text: "Čidlo teploty", styles: t2}
               - label: {id: dv1, align: TOP_RIGHT, x: -20, y: 100, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 136, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 136, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 144, text: "Tepelná pojistka", styles: t2}
               - label: {id: dv2, align: TOP_RIGHT, x: -20, y: 144, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 180, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 180, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 188, text: "Dveře", styles: t2}
               - label: {id: dv3, align: TOP_RIGHT, x: -20, y: 188, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 224, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 224, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 232, text: "Místnost", styles: t2}
               - label: {id: dv4, align: TOP_RIGHT, x: -20, y: 232, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 268, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 268, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 276, text: "Wi-Fi", styles: t2}
               - label: {id: dv5, align: TOP_RIGHT, x: -20, y: 276, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 312, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 312, width: 412, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 320, text: "Home Assistant", styles: t2}
               - label: {id: dv6, align: TOP_RIGHT, x: -20, y: 320, text: "", text_font: f_bodyb}
         - obj:
@@ -2437,10 +2626,10 @@ lvgl:
               - label: {x: 20, y: 20, text: "DISPLEJ", styles: cap}
               - label: {x: 20, y: 56, text: "Jas", styles: t2}
               - label: {id: ds0, align: TOP_RIGHT, x: -20, y: 56, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 92, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 92, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 100, text: "Vzhled", styles: t2}
               - label: {id: ds1, align: TOP_RIGHT, x: -20, y: 100, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 136, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 136, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 144, text: "V noci", styles: t2}
               - label: {id: ds2, align: TOP_RIGHT, x: -20, y: 144, text: "", text_font: f_bodyb}
               - button:
@@ -2604,36 +2793,36 @@ lvgl:
             widgets:
               - label: {id: st_cap, x: 20, y: 20, text: "", styles: cap}
               - label: {id: st_max, align: TOP_RIGHT, x: -20, y: 20, text: "", text_font: f_cap, styles: t2}
-              - obj: {id: sb0, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb1, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb2, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb3, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb4, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb5, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb6, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb7, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb8, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb9, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb10, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb11, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb12, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb13, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb14, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb15, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb16, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb17, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb18, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb19, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb20, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb21, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb22, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb23, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb24, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb25, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb26, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb27, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb28, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
-              - obj: {id: sb29, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true}
+              - obj: {id: sb0, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb1, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb2, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb3, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb4, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb5, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb6, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb7, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb8, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb9, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb10, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb11, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb12, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb13, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb14, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb15, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb16, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb17, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb18, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb19, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb20, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb21, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb22, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb23, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb24, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb25, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb26, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb27, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb28, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
+              - obj: {id: sb29, x: 20, y: 230, width: 8, height: 8, radius: 4, border_width: 0, bg_color: "${c_t3}", hidden: true, scrollable: false}
               - label: {id: sv0, x: 20, y: 200, width: 58, text_align: CENTER, text: "", text_font: f_cap, hidden: true}
               - label: {id: sv1, x: 20, y: 200, width: 58, text_align: CENTER, text: "", text_font: f_cap, hidden: true}
               - label: {id: sv2, x: 20, y: 200, width: 58, text_align: CENTER, text: "", text_font: f_cap, hidden: true}
@@ -2664,11 +2853,11 @@ lvgl:
               - label: {x: 20, y: 20, text: "SAUNOVÁNÍ", styles: cap}
               - label: {id: st_v0, x: 20, y: 47, width: 240, long_mode: DOT, text: "", text_font: f_h2}
               - label: {id: st_s0, x: 20, y: 85, width: 240, long_mode: DOT, text: "", text_font: f_cap, styles: t2}
-              - obj: {x: 20, y: 124, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 124, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 144, text: "ENERGIE", styles: cap}
               - label: {id: st_v1, x: 20, y: 171, width: 240, long_mode: DOT, text: "", text_font: f_h2}
               - label: {id: st_s1, x: 20, y: 209, width: 240, long_mode: DOT, text: "", text_font: f_cap, styles: t2}
-              - obj: {x: 20, y: 248, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 248, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 268, text: "NAHŘÁTÍ NA CÍL", styles: cap}
               - label: {id: st_v2, x: 20, y: 295, width: 240, long_mode: DOT, text: "", text_font: f_h2}
               - label: {id: st_s2, x: 20, y: 333, width: 240, long_mode: DOT, text: "", text_font: f_cap, styles: t2}
@@ -2685,21 +2874,21 @@ lvgl:
             height: 372
             scrollable: false
             widgets:
-              - obj: {id: gr_dot, x: 20, y: 27, width: 14, height: 14, radius: 7, border_width: 0, bg_color: "${c_t3}"}
+              - obj: {id: gr_dot, x: 20, y: 27, width: 14, height: 14, radius: 7, border_width: 0, bg_color: "${c_t3}", scrollable: false}
               - label: {id: gr_state, x: 44, y: 20, width: 388, height: 30, long_mode: DOT, text: "", text_font: f_st}   # height: one line (DOT needs it, else it wraps)
               - label: {x: 16, y: 64, width: 38, text_align: RIGHT, text: "100", text_font: f_cap, styles: t3}
-              - obj: {x: 64, y: 76, width: 344, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 64, y: 76, width: 344, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 16, y: 124, width: 38, text_align: RIGHT, text: "80", text_font: f_cap, styles: t3}
-              - obj: {x: 64, y: 136, width: 344, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 64, y: 136, width: 344, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 16, y: 184, width: 38, text_align: RIGHT, text: "60", text_font: f_cap, styles: t3}
-              - obj: {x: 64, y: 196, width: 344, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 64, y: 196, width: 344, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 16, y: 244, width: 38, text_align: RIGHT, text: "40", text_font: f_cap, styles: t3}
-              - obj: {x: 64, y: 256, width: 344, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 64, y: 256, width: 344, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 16, y: 304, width: 38, text_align: RIGHT, text: "20", text_font: f_cap, styles: t3}
-              - obj: {x: 64, y: 316, width: 344, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 64, y: 316, width: 344, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - line: {id: gr_tgt, x: 64, y: 76, points: [{x: 0, y: 0}, {x: 344, y: 0}], line_width: 2, line_color: "${c_t2}"}
               - line: {id: gr_rdy, x: 64, y: 76, points: [{x: 0, y: 0}, {x: 0, y: 240}], line_width: 2, line_color: "${c_ok}", hidden: true}
-              - line: {id: gr_est, x: 64, y: 76, points: [{x: 0, y: 0}, {x: 1, y: 1}], line_width: 3, line_color: "${c_t3}", line_rounded: true, hidden: true}
+              - line: {id: gr_est, x: 64, y: 76, points: [{x: 0, y: 0}, {x: 1, y: 1}], line_width: 3, line_color: "${c_t3}", line_rounded: true, hidden: true}   # stays hidden: place, colour and width for sui::dashes()
               - line: {id: gr_meas, x: 64, y: 76, points: [{x: 0, y: 0}, {x: 1, y: 1}], line_width: 4, line_color: "${c_acc}", line_rounded: true, hidden: true}
               - label: {id: gr_tl, align: TOP_RIGHT, x: -44, y: 60, text: "", text_font: f_cap, styles: t2}
               - label: {id: gr_empty, x: 64, y: 182, width: 344, text_align: CENTER, text: "", text_font: f_body, styles: t3}
@@ -2719,16 +2908,16 @@ lvgl:
               - label: {x: 20, y: 20, text: "SAUNOVÁNÍ", styles: cap}
               - label: {x: 20, y: 56, text: "Teplota", styles: t2}
               - label: {id: gr_t, align: TOP_RIGHT, x: -20, y: 56, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 92, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 92, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 100, text: "Cíl", styles: t2}
               - label: {id: gr_v0, align: TOP_RIGHT, x: -20, y: 100, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 136, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 136, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 144, text: "Doba", styles: t2}
               - label: {id: gr_v1, align: TOP_RIGHT, x: -20, y: 144, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 180, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 180, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 188, text: "Výkon", styles: t2}
               - label: {id: gr_v2, align: TOP_RIGHT, x: -20, y: 188, text: "", text_font: f_bodyb}
-              - obj: {x: 20, y: 224, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 224, width: 240, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 232, text: "Dnes", styles: t2}
               - label: {id: gr_v3, align: TOP_RIGHT, x: -20, y: 232, text: "", text_font: f_bodyb}
         - button:
@@ -2755,9 +2944,9 @@ lvgl:
             height: 372
             scrollable: false
             widgets:
-              - obj: {x: 20, y: 93, width: 712, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
-              - obj: {x: 20, y: 186, width: 712, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
-              - obj: {x: 20, y: 279, width: 712, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}"}
+              - obj: {x: 20, y: 93, width: 712, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
+              - obj: {x: 20, y: 186, width: 712, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
+              - obj: {x: 20, y: 279, width: 712, height: 1, radius: 0, border_width: 0, bg_color: "${c_div}", scrollable: false}
               - label: {x: 20, y: 32, text: "Jas", text_font: f_bodyb}
               - button:
                   id: br0
@@ -2893,7 +3082,7 @@ lvgl:
                   scrollable: false
                   pad_all: 0
                   widgets:
-                    - obj: {id: sw_night_k, x: 4, y: 4, width: 28, height: 28, radius: 14, border_width: 0, bg_color: 0xFEFEFE, clickable: false}
+                    - obj: {id: sw_night_k, x: 4, y: 4, width: 28, height: 28, radius: 14, border_width: 0, bg_color: 0xFEFEFE, clickable: false, scrollable: false}
               - obj:
                   styles: clear
                   x: 320

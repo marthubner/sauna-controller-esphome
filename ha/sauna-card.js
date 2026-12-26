@@ -1,4 +1,4 @@
-/* sauna-card – Sauna (SAWO 6 kW + ESP32 controller) for Home Assistant, 26 Dec 2026.
+/* sauna-card – Sauna (SAWO 6 kW + ESP32 controller) for David's HA, 26 Dec 2026.
  * Source: sauna-controller/ha/sauna-card.js (registered as an inline dashboard resource).
  *   type: custom:sauna-card            -> now: status, start/stop, program, temperature, length, light
  *   type: custom:sauna-card, mode: plan -> weekly plan: 7-day strip + editor for the chosen day
@@ -19,7 +19,15 @@ const SV = {
   i1: 'sensor.sauna_proud_l1', i2: 'sensor.sauna_proud_l2', i3: 'sensor.sauna_proud_l3', restart: 'button.sauna_restart',
   bl: 'light.sauna_display_7_display_backlight', lux: 'sensor.sauna_display_7_room_light', prox: 'sensor.sauna_display_7_panel_proximity',
   ptemp: 'sensor.sauna_display_7_room_temperature', phum: 'sensor.sauna_display_7_room_humidity',
+  // statistics (controller) + panel settings (display)
+  sn: 'sensor.sauna_saunovani_dnes', sup: 'sensor.sauna_posledni_nahrati', smax: 'sensor.sauna_max_teplota_dnes',
+  theme: 'select.sauna_display_7_vzhled', abri: 'switch.sauna_display_7_automaticky_jas', bri: 'number.sauna_display_7_jas',
+  night: 'switch.sauna_display_7_nocni_vypnuti_obrazovky', nfrom: 'time.sauna_display_7_nocni_vypnuti_od', nto: 'time.sauna_display_7_nocni_vypnuti_do',
+  pxm: 'number.sauna_display_7_probuzeni_priblizenim', idle: 'number.sauna_display_7_ztlumeni_po', idlep: 'number.sauna_display_7_ztlumeny_jas',
+  soff: 'button.sauna_display_7_vypnout_obrazovku', swake: 'button.sauna_display_7_probudit_obrazovku', prestart: 'button.sauna_display_7_restart',
 };
+// one-off plan (controller): ready at a date + time with a program; also set on the panel
+const OP = { on: 'switch.sauna_jednorazovy_plan', at: 'datetime.sauna_jednorazovy_plan_pripraveno_v', prog: 'select.sauna_jednorazovy_plan_program' };
 const DAYS = [['po', 'Po', 'Pondělí'], ['ut', 'Út', 'Úterý'], ['st', 'St', 'Středa'], ['ct', 'Čt', 'Čtvrtek'],
               ['pa', 'Pá', 'Pátek'], ['so', 'So', 'Sobota'], ['ne', 'Ne', 'Neděle']];
 const DE = d => ({ on: `switch.sauna_plan_${d}`, time: `time.sauna_plan_${d}_pripraveno_v`, prog: `select.sauna_plan_${d}_program` });
@@ -29,6 +37,10 @@ const HEAT_RATE = 1.1;   // °C per minute, same estimate as the panel
 
 const dur = m => m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} min`;
 const hm = d => `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+const pad = n => String(n).padStart(2, '0');
+const dtStr = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:00`;
+const dayWord = d => { const t = new Date(); t.setHours(0, 0, 0, 0); const k = Math.round((new Date(d).setHours(0, 0, 0, 0) - t) / 864e5);
+  return k === 0 ? 'dnes' : k === 1 ? 'zítra' : `${d.getDate()}. ${d.getMonth() + 1}.`; };
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 class SaunaCard extends HTMLElement {
@@ -39,7 +51,7 @@ class SaunaCard extends HTMLElement {
   set hass(h) {
     this._h = h;
     if (!this.shadowRoot) { this.attachShadow({ mode: 'open' }); this.shadowRoot.addEventListener('click', e => this._click(e)); }
-    const ids = [...Object.values(E), ...DAYS.flatMap(d => Object.values(DE(d[0]))), ...Object.values(SV)];
+    const ids = [...Object.values(E), ...DAYS.flatMap(d => Object.values(DE(d[0]))), ...Object.values(SV), ...Object.values(OP)];
     const sig = ids.map(i => h.states[i]?.state + (i === E.t ? '' : '')).join('|') + '|' + JSON.stringify(this._p) + '|' + this._sel + '|' + this._msg + '|' + this._view + '|' + !!this._ask + '|' + (h.states[SV.bl]?.attributes?.brightness ?? '')
       + '|' + Math.floor(Date.now() / 60000);
     if (sig === this._sig) return;
@@ -126,7 +138,7 @@ ${note}
   <span class="meta">${meta}</span>
 </div>
 <button class="row" data-act="view" data-v="plan"><ha-icon icon="mdi:calendar-week"></ha-icon>
-  <div class="rx"><div class="rt">Týdenní plán</div><div class="rs">${this.on(E.wk) ? (this._next() ? 'Příště ' + this._next() : 'Žádný den není zapnutý') : 'Vypnutý'}</div></div>
+  <div class="rx"><div class="rt">Plán</div><div class="rs">${this._once() || (this.on(E.wk) ? (this._next() ? 'Týdenní · příště ' + this._next() : 'Týdenní · žádný den není zapnutý') : 'Vypnutý')}</div></div>
   <ha-icon class="chev" icon="mdi:chevron-right"></ha-icon></button>`;
   }
   _alert(c, ic, txt, btn = '') {
@@ -143,6 +155,10 @@ ${note}
   _dayInfo(i) {
     const e = DE(DAYS[i][0]); const tm = (this._p[e.time] ?? this.s(e.time) ?? '').slice(0, 5);
     return { e, on: this.on(e.on), time: tm.replace(/^0/, ''), raw: tm, prog: this.s(e.prog) };
+  }
+  _once() {   // "Jednorázově dnes 19:00 · Finská" while the one-off plan is armed, or ''
+    const v = this.s(OP.at); if (!this.on(OP.on) || !v || v === 'unknown') return '';
+    const d = new Date(v.replace(' ', 'T')); return `Jednorázově ${dayWord(d)} ${hm(d)} · ${esc(this.s(OP.prog))}`;
   }
   _next() {   // "čt 18:30 · Finská" for the next planned session, or ''
     if (!this.on(E.wk)) return '';
@@ -166,8 +182,25 @@ ${note}
       return `<button class="day ${x.on ? 'on' : ''} ${i === sel ? 'sel' : ''} ${i === today ? 'today' : ''} ${i === nextIdx ? 'next' : ''}" data-act="day" data-i="${i}">
         <span class="dn">${dd[1]}</span><span class="dt">${x.on ? x.time : '–'}</span><span class="dp">${x.on ? esc(x.prog) : ''}</span></button>`; }).join('');
     const chips = PROGS.map(p => `<button class="chip ${d.prog === p[0] ? 'sel' : ''}" data-act="dprog" data-v="${p[0]}">${p[0]}<span>${p[1]} °C</span></button>`).join('');
+    const po = this.on(OP.on), pat = this._p[OP.at] ?? this.s(OP.at), pd = pat && pat !== 'unknown' ? new Date(pat.replace(' ', 'T')) : null;
+    const pprog = this.s(OP.prog), pchips = PROGS.map(p => `<button class="chip ${pprog === p[0] ? 'sel' : ''}" data-act="pprog" data-v="${p[0]}">${p[0]}<span>${p[1]} °C</span></button>`).join('');
+    const once = !this.st(OP.on) ? '' : `
+<div class="ph">
+  <div><div class="pt">Jednorázově</div>
+  <div class="ps">${po && pd ? `Připraveno ${dayWord(pd)} v ${hm(pd)} · ${esc(pprog)}` : 'Vypnuto'}</div></div>
+  <button class="tog ${po ? 'ton' : ''}" data-act="pon" aria-label="Jednorázový plán"><span></span></button>
+</div>
+<div class="ed">
+  <div class="steps one">
+    <div class="step"><div class="sl">Připraveno v</div><div class="sr">
+      <button data-act="ptime" data-d="-15">−</button><span class="sv">${pd ? `${dayWord(pd)} ${hm(pd)}` : '–'}</span><button data-act="ptime" data-d="15">+</button></div></div>
+  </div>
+  <div class="chips">${pchips}</div>
+  <div class="hint">Plán z Home Assistant se spustí, jen když od poslední kontroly kabiny nikdo neotevřel dveře${this.st(E.remote) ? (this.on(E.remote) ? ' (teď splněno)' : ' (teď nesplněno – zkontrolujte kabinu)') : ''}.</div>
+</div>`;
     return `
 ${inCard ? `<button class="back" data-act="view" data-v="control"><ha-icon icon="mdi:chevron-left"></ha-icon>Zpět na saunu</button>` : ''}
+${once}
 <div class="ph">
   <div><div class="pt">Týdenní plán</div>
   <div class="ps">${wk ? (nx ? `Příště ${nx}` : 'Žádný den není zapnutý') : 'Vypnutý – sauna se podle plánu nezapne'}</div></div>
@@ -206,16 +239,40 @@ ${inCard ? `<button class="back" data-act="view" data-v="control"><ha-icon icon=
     // phases: while heating each should carry ~8,3 A (6 kW / 3 / 245 V)
     const ph = [['L1', SV.i1], ['L2', SV.i2], ['L3', SV.i3]].map(([n, e]) => { const a = N(e); const low = heat && !(a > 2);
       return `<div class="pc" data-act="more" data-e="${e}" style="cursor:pointer"><div class="pn">${n}</div><div class="pa">${f1(a)} A</div><div class="pb"><div style="width:${Math.max(0, Math.min(100, (a || 0) / 10 * 100))}%;background:${low ? bad : (heat ? C.acc : 'var(--disabled-text-color,#888)')}"></div></div></div>`; }).join('');
+    // today (controller statistics)
+    if (this.st(SV.sn)) {
+      const up = N(SV.sup), mx = N(SV.smax);
+      h += `<div class="sh">Dnes</div>`;
+      h += this._li('mdi:counter', 'Saunování', 'dosáhlo „připraveno“ nebo běželo ≥ 30 min', isNaN(N(SV.sn)) ? '–' : Math.round(N(SV.sn)), null, SV.sn);
+      h += this._li('mdi:timer-sand', 'Poslední nahřátí', 'od zapnutí do „připraveno“', isNaN(up) ? '–' : dur(Math.round(up)), null, SV.sup);
+      h += this._li('mdi:thermometer-high', 'Nejvyšší teplota', '', isNaN(mx) ? '–' : `${Math.round(mx)} °C`, null, SV.smax);
+    }
     h += `<div class="sh">Fáze topení ${heat ? '· topí' : '· netopí'}</div><div class="ph3">${ph}</div>`;
     h += `<div class="ls" style="font-size:12px;color:${C.sec}">Při topení má každá fáze kolem 8 A. Fáze pod 2 A po dobu 30 s = porucha „výpadek fáze“.</div>`;
     // panel
     const bl = this.st(SV.bl), blv = bl?.state === 'on' ? Math.round((bl.attributes?.brightness ?? 0) / 2.55) + ' %' : 'zhasnuto';
     const lx = N(SV.lux), px = N(SV.prox), tp = N(SV.ptemp), hu = N(SV.phum);
     h += `<div class="sh">Panel u sauny</div>`;
-    h += this._li('mdi:brightness-6', 'Podsvícení', 'podle světla v místnosti', blv, null, SV.bl);
+    h += this._li('mdi:brightness-6', 'Podsvícení', this.on(SV.abri) ? 'podle světla v místnosti' : 'ručně nastavený jas', blv, null, SV.bl);
     h += this._li('mdi:white-balance-sunny', 'Světlo v místnosti', '', isNaN(lx) ? '–' : `${Math.round(lx)} lx`, null, SV.lux);
-    h += this._li('mdi:account-arrow-right', 'Přiblížení', 'probudí panel pod 0,5 m', isNaN(px) ? 'nikdo' : `${f1(px)} m`, null, SV.prox);
+    const pxm = N(SV.pxm), pxs = isNaN(pxm) ? '' : pxm > 0 ? `probudí panel pod ${pxm.toLocaleString('cs-CZ')} m` : 'probouzení vypnuté';
+    h += this._li('mdi:account-arrow-right', 'Přiblížení', pxs, isNaN(px) ? 'nikdo' : `${f1(px)} m`, null, SV.prox);
     h += this._li('mdi:home-thermometer', 'Místnost u panelu', '', `${f1(tp)} °C · ${isNaN(hu) ? '–' : Math.round(hu)} %`, null, SV.ptemp);
+    // panel settings (same as Nastavení on the panel); a tap opens the HA dialog to change one
+    if (this.st(SV.theme)) {
+      const tt = e => (S(e) || '').slice(0, 5).replace(/^0/, ''), ab = this.on(SV.abri);
+      h += `<div class="sh">Nastavení panelu</div>`;
+      h += this._li('mdi:theme-light-dark', 'Vzhled', 'automaticky = tmavý po západu slunce', esc(S(SV.theme) ?? '–'), null, SV.theme);
+      h += this._li('mdi:brightness-auto', 'Automatický jas', '', ab ? 'zapnuto' : 'vypnuto', null, SV.abri);
+      if (!ab) h += this._li('mdi:brightness-6', 'Jas', '', isNaN(N(SV.bri)) ? '–' : `${Math.round(N(SV.bri))} %`, null, SV.bri);
+      h += this._li('mdi:weather-night', 'Noční vypnutí obrazovky', this.on(SV.night) ? 'dotyk ji na chvíli probudí' : '', this.on(SV.night) ? `${tt(SV.nfrom)} – ${tt(SV.nto)}` : 'vypnuto', null, SV.night);
+      if (this.on(SV.night)) { h += this._li('mdi:weather-night', 'Noc od', '', tt(SV.nfrom) || '–', null, SV.nfrom); h += this._li('mdi:weather-sunny', 'Noc do', '', tt(SV.nto) || '–', null, SV.nto); }
+      h += this._li('mdi:motion-sensor', 'Probuzení přiblížením', '0 = vypnuto', isNaN(pxm) ? '–' : pxm > 0 ? `${pxm.toLocaleString('cs-CZ')} m` : 'vypnuto', null, SV.pxm);
+      h += this._li('mdi:brightness-4', 'Ztlumení bez dotyku', 'úvodní obrazovka', isNaN(N(SV.idle)) ? '–' : `po ${Math.round(N(SV.idle))} s na ${Math.round(N(SV.idlep))} %`, null, SV.idle);
+      h += `<div class="acts"><button class="btn" data-act="press" data-e="${SV.soff}"><ha-icon icon="mdi:monitor-off"></ha-icon>Vypnout obrazovku</button>
+        <button class="btn" data-act="press" data-e="${SV.swake}"><ha-icon icon="mdi:monitor"></ha-icon>Probudit</button>
+        <button class="btn" data-act="restart-panel"><ha-icon icon="mdi:restart"></ha-icon>Restartovat panel</button></div>`;
+    }
     h += `<div class="acts"><button class="btn" data-act="restart"><ha-icon icon="mdi:restart"></ha-icon>Restartovat řídicí jednotku</button></div>`;
     return h;
   }
@@ -226,6 +283,8 @@ ${inCard ? `<button class="back" data-act="view" data-v="control"><ha-icon icon=
     const a = b.dataset.act, h = this._h;
     if (a === 'view') { this._view = b.dataset.v; this._sig = ''; this.hass = h; this.scrollIntoView?.({ block: 'nearest' }); return; }
     if (a === 'restart') { if (confirm('Restartovat řídicí jednotku sauny? Běžící saunování skončí.')) h.callService('button', 'press', { entity_id: SV.restart }); return; }
+    if (a === 'press') { h.callService('button', 'press', { entity_id: b.dataset.e }); return; }
+    if (a === 'restart-panel') { if (confirm('Restartovat panel u sauny? Sauna běží dál.')) h.callService('button', 'press', { entity_id: SV.prestart }); return; }
     if (a === 'more') { this.dispatchEvent(new CustomEvent('hass-more-info', { bubbles: true, composed: true, detail: { entityId: b.dataset.e } })); return; }
     if (a === 'start') {   // starting from HA (someone may not be at the sauna) needs a confirmation
       this._ask = true; this._sig = ''; this.hass = h;
@@ -255,6 +314,17 @@ ${inCard ? `<button class="back" data-act="view" data-v="control"><ha-icon icon=
     else if (a === 'day') { this._sel = +b.dataset.i; this._sig = ''; this.hass = h; }
     else if (a === 'don') h.callService('switch', 'toggle', { entity_id: DE(DAYS[this._sel][0]).on });
     else if (a === 'dprog') h.callService('select', 'select_option', { entity_id: DE(DAYS[this._sel][0]).prog, option: b.dataset.v });
+    else if (a === 'pon') h.callService('switch', 'toggle', { entity_id: OP.on });   // armed from HA: a past time becomes the next one
+    else if (a === 'pprog') h.callService('select', 'select_option', { entity_id: OP.prog, option: b.dataset.v });
+    else if (a === 'ptime') {   // ±15 min; a time that is already over becomes the same time tomorrow
+      const cur = this._p[OP.at] ?? this.s(OP.at), now = new Date();
+      let d = cur && cur !== 'unknown' ? new Date(cur.replace(' ', 'T')) : new Date(now.getTime() + 3 * 3600e3);
+      d = new Date(d.getTime() + +b.dataset.d * 60e3); d.setMinutes(Math.round(d.getMinutes() / 15) * 15, 0, 0);
+      while (d <= now) d = new Date(d.getTime() + 864e5);
+      while (d - now > 864e5 * 7) d = new Date(d.getTime() - 864e5);
+      const v = dtStr(d); this._p[OP.at] = v; this._sig = ''; this.hass = h;
+      clearTimeout(this._pt); this._pt = setTimeout(() => { h.callService('datetime', 'set_value', { entity_id: OP.at, datetime: v }); setTimeout(() => { delete this._p[OP.at]; this._sig = ''; this.hass = this._h; }, 1500); }, 500);
+    }
     else if (a === 'dtime') {
       const e = DE(DAYS[this._sel][0]).time, cur = (this._p[e] ?? this.s(e) ?? '18:00').slice(0, 5).split(':').map(Number);
       let m = ((cur[0] * 60 + cur[1] + +b.dataset.d) % 1440 + 1440) % 1440; m = Math.round(m / 15) * 15 % 1440;

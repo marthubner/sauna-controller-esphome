@@ -14,7 +14,6 @@
 
 # Typography defaults (IPS 5"). The 7" TN board overrides them with heavier/larger secondary text.
 substitutions:
-  prox_m: "0.5"      # wake when someone is closer than this (m) to the panel (0.8 until 2026-12-25: woke too eagerly)
   w_cap: "600"
   s_cap: "14"
   w_body: "400"
@@ -111,7 +110,7 @@ packet_transport:
     update_interval: 2s
     ping_pong_enable: false               # off: it kept rejecting the data on this wired link (2026-12-23)
     encryption: !secret link_encryption_key
-    sensors: [req_on, req_src, req_target, req_len, req_light, req_prog, req_wk, req_test, req_mask, req_seq]   # req_seq LAST: the controller acts on it, the values must already be in
+    sensors: [req_on, req_src, req_target, req_len, req_light, req_prog, req_wk, req_test, req_plan, req_mask, req_seq]   # req_seq LAST: the controller acts on it, the values must already be in
     providers:
       - name: sauna-controller
         encryption: !secret link_encryption_key
@@ -276,6 +275,7 @@ globals:
   - {id: g_wk, type: 'std::array<int, 7>', initial_value: '{0, 0, 0, 0, 0, 0, 0}'}   # weekly plan per day: bit16 on, bits12-13 program, bits0-11 minute
   - {id: g_sh_wk, type: 'std::array<int, 7>', initial_value: '{0, 0, 0, 0, 0, 0, 0}'}
   - {id: g_wk_on, type: bool, initial_value: "false"}
+  - {id: g_plan_req, type: int, initial_value: "-1"}     # one-off plan change to send (sauna::plan_pack; -1 none)
   - {id: g_sh_wk_on, type: bool, initial_value: "false"}
   - {id: g_out, type: float, initial_value: "NAN"}       # outdoor temperature (HA weather, via the controller)
   # panel sensors (SHT40, VEML7700, VL53L0X) - placeholders until they are wired; the UI shows "čidlo nepřipojeno"
@@ -290,6 +290,9 @@ globals:
   - {id: g_theme, type: int, initial_value: "0", restore_value: true}    # 0 light · 1 dark · 2 auto (dark while the sun is down, from HA sun.sun)
   - {id: g_dark_auto, type: bool, initial_value: "false", restore_value: true}   # what auto decided (kept: no light flash at boot)
   - {id: g_auto_bri, type: bool, initial_value: "false", restore_value: true}   # brightness follows the room light
+  - {id: g_night_on, type: bool, restore_value: true, initial_value: "true"}    # backlight off at night (tap wakes it for cfg_night_s)
+  - {id: g_night_from, type: int, restore_value: true, initial_value: "0"}      # minute of day
+  - {id: g_night_to, type: int, restore_value: true, initial_value: "480"}
   - {id: g_ack, type: bool, initial_value: "false"}       # user asked to acknowledge the fault (one-shot)
   - {id: g_req_ms, type: uint32_t, initial_value: "0"}   # millis() of the last request (0 = none pending)
   - {id: g_req_src, type: int, initial_value: "0"}       # 0 panel, 1 schedule
@@ -331,7 +334,8 @@ interval:
           if (id(c_door).has_state()) id(g_door_open) = id(c_door).state;
           if (id(c_heat).has_state()) id(g_heater) = id(c_heat).state;
           bool pend = id(g_on) != id(g_sh_on) || id(g_target) != id(g_sh_tgt) || id(g_len_min) != id(g_sh_len) ||
-                      id(g_light) != id(g_sh_light) || id(g_prog) != id(g_sh_prog) || id(g_wk_on) != id(g_sh_wk_on) || id(g_ack) || id(g_cabin_req);
+                      id(g_light) != id(g_sh_light) || id(g_prog) != id(g_sh_prog) || id(g_wk_on) != id(g_sh_wk_on) || id(g_ack) || id(g_cabin_req) ||
+                      id(g_plan_req) >= 0;
           for (int i = 0; i < 7; i++) pend |= id(g_wk)[i] != id(g_sh_wk)[i];
           // fast tapping: the controller's echo of an older request must not undo newer taps -> the c_* handlers ignore
           // echoes while a request is in flight (g_req_ms); 5 s after the LAST request one re-sync takes its real state
@@ -354,13 +358,15 @@ interval:
           bool wk_diff = id(g_wk_on) != id(g_sh_wk_on);
           for (int i = 0; i < 7; i++) wk_diff |= id(g_wk)[i] != id(g_sh_wk)[i];
           if (on == id(g_sh_on) && tgt == id(g_sh_tgt) && len == id(g_sh_len) && light == id(g_sh_light) &&
-              id(g_prog) == id(g_sh_prog) && !wk_diff && !id(g_ack) && id(g_test_req) < 0 && !id(g_cabin_req)) return;
+              id(g_prog) == id(g_sh_prog) && !wk_diff && !id(g_ack) && id(g_test_req) < 0 && !id(g_cabin_req) && id(g_plan_req) < 0) return;
           int wk = -1;                                  // one weekly-plan change per request (day 7 = plan on/off)
           if (id(g_wk_on) != id(g_sh_wk_on)) wk = (7 << 17) | (id(g_wk_on) ? 65536 : 0);
           else for (int i = 0; i < 7; i++) if (id(g_wk)[i] != id(g_sh_wk)[i]) { wk = (i << 17) | id(g_wk)[i]; break; }
           const int mask = (on != id(g_sh_on)) | (tgt != id(g_sh_tgt)) << 1 | (len != id(g_sh_len)) << 2 | (light != id(g_sh_light)) << 3
-                         | (id(g_prog) != id(g_sh_prog)) << 4 | (wk >= 0) << 5 | id(g_ack) << 6 | (id(g_test_req) >= 0) << 7 | id(g_cabin_req) << 8;
+                         | (id(g_prog) != id(g_sh_prog)) << 4 | (wk >= 0) << 5 | id(g_ack) << 6 | (id(g_test_req) >= 0) << 7 | id(g_cabin_req) << 8
+                         | (id(g_plan_req) >= 0) << 9;
           if (id(g_test_req) >= 0) { id(req_test).publish_state(id(g_test_req)); id(g_test_req) = -1; }
+          if (id(g_plan_req) >= 0) { id(req_plan).publish_state(id(g_plan_req)); id(g_plan_req) = -1; }
           if (wk >= 0) {
             const int d = wk >> 17;
             if (d == 7) id(g_sh_wk_on) = id(g_wk_on); else id(g_sh_wk)[d] = id(g_wk)[d];
@@ -402,9 +408,12 @@ sensor:
               if (!id(g_auto_bri) || std::isnan(x)) return;
               // asymmetric (2026-12-25): brighter FAST (light switched on: ~1 s), darker SLOW (room light averaged over
               // 8 s, in log space, + 2 s hold) - a lamp going off or a shadow must not dim it at once
-              auto lvl_of = [](float lx) {                          // same range as the buttons: <= 5 lx -> 10 %, >= 300 lx -> 100 %
-                const float f = std::log10(std::max(lx, 5.0f) / 5.0f) / std::log10(60.0f);
-                return (10 + (int) std::lround(90.0f * std::min(1.0f, f)) + 2) / 5 * 5; };   // 5 % steps
+              // HA settings: <= cfg_lux_lo -> cfg_bri_min %, >= cfg_lux_hi -> 100 %, log scale in between, 5 % steps
+              const float lx_lo = std::max(0.1f, id(cfg_lux_lo).state), lx_hi = std::max(lx_lo * 1.5f, id(cfg_lux_hi).state);
+              const int bmin = (int) id(cfg_bri_min).state;
+              auto lvl_of = [lx_lo, lx_hi, bmin](float lx) {
+                const float f = std::log10(std::max(lx, lx_lo) / lx_lo) / std::log10(lx_hi / lx_lo);
+                return (bmin + (int) std::lround((100 - bmin) * std::min(1.0f, f)) + 2) / 5 * 5; };
               static float hist[16]; static uint8_t hn = 0, hi = 0; static float prev = NAN;
               hist[hi] = std::log10(std::max(x, 0.1f)); hi = (hi + 1) % 16; if (hn < 16) hn++;
               float avg = 0; for (int i = 0; i < hn; i++) avg += hist[i]; avg /= hn;
@@ -422,7 +431,8 @@ sensor:
               if (id(g_scr_off)) return;                            // switched off: keep it dark
               const float lvl = b / 100.0f;
               auto call = id(backlight).turn_on();
-              call.set_brightness(lv_disp_get_inactive_time(NULL) > 45000 ? std::min(0.35f, lvl) : lvl);
+              const bool dim = lv_disp_get_inactive_time(NULL) > id(cfg_idle_s).state * 1000;   // idle screen: dimmed
+              call.set_brightness(dim ? std::min(id(cfg_idle_pct).state / 100.0f, lvl) : lvl);
               call.set_transition_length(brighter ? 300 : 2000);   // up quick, down as a slow fade
               call.perform();
   # auto theme (Vzhled: Automaticky) follows the sun, not the room light (2026-12-25): dark below -3° elevation
@@ -473,10 +483,15 @@ sensor:
             // < 3 cm = a failed measurement: the stock driver passes the sensor's error result through as 0.00 m (fbr1)
             static uint8_t near = 0;
             const bool valid = !std::isnan(x) && x >= 0.03f;
-            near = (valid && x < ${prox_m}) ? std::min(near + 1, 10) : 0;
+            const float lim = id(cfg_prox_m).state;     // HA setting "Probuzení přiblížením" (0 = off)
+            near = (valid && lim > 0 && x < lim) ? std::min(near + 1, 10) : 0;
             static uint8_t away = 0; away = near ? 0 : std::min(away + 1, 20);
             if (away >= 8) id(g_prox_hold) = false;      // nobody near for 2 s: proximity may wake the panel again
             if (near >= 2) id(prox_wake).execute();     // 2 readings in a row (~0.5 s): no wake on a stray reflection
+  # ---- device health (HA)
+  - {platform: wifi_signal, name: Wi-Fi signál, update_interval: 60s, entity_category: diagnostic}
+  - {platform: uptime, name: Doba běhu, update_interval: 60s, entity_category: diagnostic}
+  - {platform: template, name: VL53 restarty, icon: mdi:restart-alert, accuracy_decimals: 0, state_class: total_increasing, entity_category: diagnostic, update_interval: 60s, lambda: 'return id(g_vl_rst);'}
   # ---- link: requests to the controller (published by the shadow-diff in the 1 s tick)
   - {platform: template, id: req_seq, internal: true, update_interval: never}
   - {platform: template, id: req_on, internal: true, update_interval: never}
@@ -487,6 +502,7 @@ sensor:
   - {platform: template, id: req_prog, internal: true, update_interval: never}
   - {platform: template, id: req_wk, internal: true, update_interval: never}
   - {platform: template, id: req_test, internal: true, update_interval: never}   # service page relay click test
+  - {platform: template, id: req_plan, internal: true, update_interval: never}   # one-off plan set / cancel (plan_pack)
   - {platform: template, id: req_mask, internal: true, update_interval: never}   # which fields the user changed
   # ---- link: state from the controller -> display model (globals)
   - {platform: packet_transport, id: c_temp, provider: sauna-controller, remote_id: t_cabin, internal: true, on_value: {then: [lambda: 'if (id(g_ctl)) id(g_temp) = x;']}}
@@ -508,6 +524,9 @@ sensor:
   - {platform: packet_transport, id: c_wk6, provider: sauna-controller, remote_id: s_wk6, internal: true, on_value: {then: [lambda: 'static float l = NAN; if (std::isnan(x) || x == l) return; l = x; if (id(g_ctl) && !id(g_req_ms) && id(g_wk)[6] == id(g_sh_wk)[6]) id(g_wk)[6] = id(g_sh_wk)[6] = (int) x;']}}
   - {platform: packet_transport, id: c_test, provider: sauna-controller, remote_id: s_test, internal: true, on_value: {then: [lambda: 'if (id(g_test_req) >= 0 || (id(g_req_ms) && millis() - id(g_req_ms) < 2500)) return; id(g_test_on) = std::isnan(x) ? 0 : (int) x;', script.execute: ui_refresh]}}
   - {platform: packet_transport, id: c_out, provider: sauna-controller, remote_id: s_out, internal: true, on_value: {then: [lambda: 'id(g_out) = x;']}}
+  # one-off plan as the controller has it: seconds until ready (-1 none) + program
+  - {platform: packet_transport, id: c_plan_p, provider: sauna-controller, remote_id: s_plan_p, internal: true}
+  - {platform: packet_transport, id: c_plan_in, provider: sauna-controller, remote_id: s_plan_in, internal: true, on_value: {then: [lambda: 'if (id(g_ctl) && !id(g_req_ms) && id(g_plan_req) < 0) id(plan_sync).execute();']}}
   - {platform: packet_transport, id: c_fault, provider: sauna-controller, remote_id: s_fault, internal: true}
   - platform: packet_transport
     id: c_state
@@ -576,3 +595,134 @@ script:
           if (id(c_wkon).has_state()) id(g_wk_on) = id(c_wkon).state;
           id(g_sh_prog) = id(g_prog); id(g_sh_wk) = id(g_wk); id(g_sh_wk_on) = id(g_wk_on); id(g_ack) = false;
           id(g_sh_on) = id(g_on); id(g_sh_tgt) = id(g_target); id(g_sh_len) = id(g_len_min); id(g_sh_light) = id(g_light);
+      - script.execute: plan_sync
+
+  # the controller's one-off plan -> panel (shown in the plan dialog, status line, Diagnostika)
+  - id: plan_sync
+    then:
+      - lambda: |-
+          const float in = id(c_plan_in).state;
+          if (std::isnan(in)) return;                   // no data (yet): keep what the panel shows
+          if (in >= 0) {
+            auto now = id(ha_time).now().is_valid() ? id(ha_time).now() : id(sntp_time).now();
+            if (!now.is_valid()) return;
+            const uint32_t at = (now.timestamp + (uint32_t) in + 30) / 60 * 60;   // ready times are whole minutes
+            const ESPTime r = ESPTime::from_epoch_local(at);
+            id(g_plan_at) = at; id(g_plan_min) = r.hour * 60 + r.minute;
+            if (!std::isnan(id(c_plan_p).state)) id(g_plan_p) = sauna::prog((int) id(c_plan_p).state);
+          }
+          id(g_plan_on) = in >= 0;
+
+  # backlight to g_bright now, unless the screen is switched off or dimmed on the idle screen
+  - id: bright_apply
+    then:
+      - if:
+          condition: {lambda: 'return id(g_scr_off) == 0;'}
+          then:
+            - light.turn_on:
+                id: backlight
+                brightness: !lambda |-
+                  const float l = id(g_bright) / 100.0f;
+                  return lv_obj_has_flag(id(idle_screen), LV_OBJ_FLAG_HIDDEN) ? l : std::min(id(cfg_idle_pct).state / 100.0f, l);
+
+# ------------------------------------------------------------------ panel settings in Home Assistant
+# The same settings as Nastavení on the panel: the panel's globals stay the model (restored), these entities show
+# them (lambda, 2 s) and change them (set_action). The cfg_* numbers are settings the panel has no screen for.
+select:
+  - platform: template
+    id: set_theme
+    name: Vzhled
+    icon: mdi:theme-light-dark
+    entity_category: config
+    options: [Světlý, Tmavý, Automaticky]          # = g_theme 0 / 1 / 2 (auto: dark while the sun is down)
+    update_interval: 2s
+    lambda: 'return std::string(id(set_theme).option_at(std::max(0, std::min(2, id(g_theme)))));'
+    set_action:
+      - lambda: 'id(g_theme) = (int) id(set_theme).index_of(x).value_or(0);'
+      - script.execute: theme_apply
+      - script.execute: save_now
+
+switch:
+  - platform: template
+    id: set_auto_bri
+    name: Automatický jas
+    icon: mdi:brightness-auto
+    entity_category: config
+    lambda: return id(g_auto_bri);
+    turn_on_action:
+      - lambda: 'id(g_auto_bri) = true;'           # the next light reading sets the level
+      - script.execute: save_now
+    turn_off_action:
+      - lambda: 'id(g_auto_bri) = false; id(g_bright) = id(g_bright_m);'
+      - script.execute: bright_apply
+      - script.execute: save_now
+  - platform: template
+    id: set_night
+    name: Noční vypnutí obrazovky
+    icon: mdi:weather-night
+    entity_category: config
+    lambda: return id(g_night_on);
+    turn_on_action:
+      - lambda: 'id(g_night_on) = true;'
+      - script.execute: save_now
+    turn_off_action:
+      - lambda: 'id(g_night_on) = false;'
+      - script.execute: save_now
+
+datetime:
+  - platform: template
+    id: set_night_from
+    type: time
+    name: Noční vypnutí od
+    icon: mdi:weather-night
+    entity_category: config
+    update_interval: 2s
+    lambda: 'ESPTime t{}; t.hour = id(g_night_from) / 60; t.minute = id(g_night_from) % 60; t.second = 0; return t;'
+    set_action:
+      - lambda: 'id(g_night_from) = x.hour * 60 + x.minute;'
+      - script.execute: save_now
+  - platform: template
+    id: set_night_to
+    type: time
+    name: Noční vypnutí do
+    icon: mdi:weather-sunny
+    entity_category: config
+    update_interval: 2s
+    lambda: 'ESPTime t{}; t.hour = id(g_night_to) / 60; t.minute = id(g_night_to) % 60; t.second = 0; return t;'
+    set_action:
+      - lambda: 'id(g_night_to) = x.hour * 60 + x.minute;'
+      - script.execute: save_now
+
+number:
+  - platform: template
+    id: set_bright
+    name: Jas
+    icon: mdi:brightness-6
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 10
+    max_value: 100
+    step: 5
+    update_interval: 2s
+    lambda: return id(g_bright_m);
+    set_action:                                     # a fixed level = manual brightness (as the panel buttons)
+      - lambda: 'id(g_auto_bri) = false; id(g_bright) = id(g_bright_m) = (int) x;'
+      - script.execute: bright_apply
+      - script.execute: save_now
+  # former fixed values (defaults = what the firmware used until 2026-12-26)
+  - {platform: template, id: cfg_prox_m, name: Probuzení přiblížením, icon: mdi:motion-sensor, entity_category: config, unit_of_measurement: m, min_value: 0, max_value: 1.2, step: 0.05, mode: box, optimistic: true, restore_value: true, initial_value: 0.5}   # 0 = off
+  - {platform: template, id: cfg_idle_s, name: Ztlumení po, icon: mdi:timer-outline, entity_category: config, unit_of_measurement: s, min_value: 10, max_value: 600, step: 5, mode: box, optimistic: true, restore_value: true, initial_value: 45}
+  - {platform: template, id: cfg_idle_pct, name: Ztlumený jas, icon: mdi:brightness-4, entity_category: config, unit_of_measurement: "%", min_value: 0, max_value: 100, step: 5, mode: box, optimistic: true, restore_value: true, initial_value: 35}
+  - {platform: template, id: cfg_home_s, name: Návrat na úvod po, icon: mdi:home-clock, entity_category: config, unit_of_measurement: s, min_value: 30, max_value: 1800, step: 30, mode: box, optimistic: true, restore_value: true, initial_value: 300}
+  - {platform: template, id: cfg_night_s, name: Noční zhasnutí po, icon: mdi:timer-sand, entity_category: config, unit_of_measurement: s, min_value: 10, max_value: 600, step: 5, mode: box, optimistic: true, restore_value: true, initial_value: 60}
+  - {platform: template, id: cfg_lux_lo, name: Auto jas – tma pod, icon: mdi:brightness-5, entity_category: config, unit_of_measurement: lx, min_value: 0.5, max_value: 100, step: 0.5, mode: box, optimistic: true, restore_value: true, initial_value: 5}
+  - {platform: template, id: cfg_lux_hi, name: Auto jas – plně nad, icon: mdi:brightness-7, entity_category: config, unit_of_measurement: lx, min_value: 20, max_value: 3000, step: 10, mode: box, optimistic: true, restore_value: true, initial_value: 300}
+  - {platform: template, id: cfg_bri_min, name: Auto jas – minimum, icon: mdi:brightness-4, entity_category: config, unit_of_measurement: "%", min_value: 5, max_value: 100, step: 5, mode: box, optimistic: true, restore_value: true, initial_value: 10}
+
+button:
+  - {platform: template, name: Vypnout obrazovku, icon: mdi:monitor-off, on_press: {then: [script.execute: {id: screen_off, why: 1}]}}   # a tap wakes it
+  - {platform: template, name: Probudit obrazovku, icon: mdi:monitor, on_press: {then: [script.execute: screen_wake, lvgl.widget.hide: idle_screen]}}
+  - {platform: restart, name: Restart, entity_category: diagnostic}
+
+text_sensor:
+  - {platform: version, name: Verze firmwaru, hide_timestamp: false, entity_category: diagnostic}

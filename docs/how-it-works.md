@@ -82,7 +82,20 @@ shut in the cabin") presses the cabin-check button and then starts.
 | Bio | 55 °C | 2 h |
 
 Changing the target or the length by hand turns the program into "Vlastní". The length counts from the moment the cabin
-is ready (target − 1.5 °C). The weekly plan starts the heater early enough to be ready at the set time. The light
+is ready (target − 1.5 °C). The program table and the heat-up estimate live in one file, `esphome/sauna_programs.h`,
+shared by the controller and the display.
+
+## Plans
+
+Both plans live in the controller, so they work without the panel. Each one gives a time when the cabin should be
+ready; the controller starts early by an estimate: about 1.1 °C per minute from at most 40 °C, plus 5 minutes, at
+least 10 minutes. That rate is a guess so far: the sauna has only been run to about 40 °C.
+
+- **Weekly plan**: per weekday on/off, ready time and program.
+- **One-off plan** ("Naplánovat" on the panel, or `switch.sauna_jednorazovy_plan` + date and time in HA): one start
+  at a date and time. If the controller was off and comes back more than 30 minutes after that time, the plan is
+  dropped rather than starting late. A one-off plan set on the panel counts as a cabin check; one turned on from Home
+  Assistant starts only if the cabin check still holds at that moment (see above). The light
 switches itself off 15 minutes after a session.
 
 ## Measuring
@@ -101,5 +114,6 @@ switches itself off 15 minutes after a session.
 
 The UI is ESPHome LVGL on the 800 × 480 screen, in Czech: a home screen with the cabin temperature, program and the
 start button, a heating view with time left and power, programs, a weekly plan, and a service page with diagnostics,
-an event log and a relay test (one relay for 5 s, never while heating). The fonts are Inter with tabular figures
+an event log and a relay test (one relay for 5 s, never while heating). Its settings (look, brightness, night screen-off,
+proximity wake, dimming) are also Home Assistant entities, see [ha-entities.md](ha-entities.md). The fonts are Inter with tabular figures
 (`esphome/fonts/make_tnum.py`).

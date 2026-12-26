@@ -10,6 +10,7 @@
 #include <set>
 #include <vector>
 #include "lvgl_private.h"   // obj->styles / display->screens for the theme remap
+#include "sauna_programs.h"
 
 namespace sui {
 
@@ -97,11 +98,35 @@ inline void border(lv_obj_t *o, uint32_t c, int32_t width) {
   if (changed(o, 8, width)) lv_obj_set_style_border_width(o, width, LV_PART_MAIN);
 }
 
-// minutes to heat from t (NaN = unknown -> 22 °C) to target: ~1.1 K/min above 40 °C + 5 min, at least 10 min
-// same estimate as the controller's weekly plan (it cannot know how warm the cabin will be later: at most 40 °C)
-inline int heat_min(float target, float t) {
-  const float from = std::isnan(t) ? 22.0f : std::min(t, 40.0f);
-  return std::max(10, (int) ceilf((target - from) / 1.1f) + 5);
+// programs + heat-up estimate: shared with the controller (sauna_programs.h)
+using sauna::heat_min;
+using sauna::heat_left_min;
+
+// ---- dashed line between two points of any slope (LVGL dashes only horizontal and vertical lines): a row of short
+// lines, 9 px on / 9 px off. `ln` stays hidden; it gives the parent, the position, the width and the (themed) colour.
+static const int DASH_N = 24;                      // the plot diagonal is about 420 px = 24 dashes
+inline lv_obj_t **dash_objs() { static lv_obj_t *d[DASH_N] = {}; return d; }
+inline void dashes_hide() { for (int i = 0; i < DASH_N; i++) if (dash_objs()[i]) hidden(dash_objs()[i], true); }
+inline void dashes(lv_obj_t *ln, lv_point_precise_t a, lv_point_precise_t b) {
+  static lv_point_precise_t p[DASH_N][2];          // LVGL keeps the pointer, not a copy
+  lv_obj_t **d = dash_objs();
+  const float dx = b.x - a.x, dy = b.y - a.y, len = sqrtf(dx * dx + dy * dy);
+  for (int i = 0; i < DASH_N; i++) {
+    if (!d[i]) {
+      d[i] = lv_line_create(lv_obj_get_parent(ln));
+      lv_obj_set_pos(d[i], lv_obj_get_style_x(ln, LV_PART_MAIN), lv_obj_get_style_y(ln, LV_PART_MAIN));
+      lv_obj_set_style_line_width(d[i], lv_obj_get_style_line_width(ln, LV_PART_MAIN), LV_PART_MAIN);
+      lv_obj_set_style_line_rounded(d[i], true, LV_PART_MAIN);
+      lv_obj_move_to_index(d[i], lv_obj_get_index(ln));       // below the measured curve
+    }
+    const float s = i * 18.0f, e = std::min(len, s + 9.0f);
+    if (s >= len) { hidden(d[i], true); continue; }
+    p[i][0].x = a.x + dx * s / len; p[i][0].y = a.y + dy * s / len;
+    p[i][1].x = a.x + dx * e / len; p[i][1].y = a.y + dy * e / len;
+    lv_line_set_points(d[i], p[i], 2);
+    lv_obj_set_style_line_color(d[i], lv_obj_get_style_line_color(ln, LV_PART_MAIN), LV_PART_MAIN);
+    hidden(d[i], false);
+  }
 }
 
 // "12.5" -> "12,5" (Czech decimal comma)
