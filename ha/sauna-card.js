@@ -7,30 +7,31 @@
  * Same words and colours as the 7" panel at the sauna. Everything else (history, currents, service) lives
  * in the subview, not here. */
 const E = {
-  sw: 'switch.sauna_sauna', light: 'switch.sauna_svetlo_v_saune', t: 'sensor.sauna_teplota_v_saune',
-  tgt: 'number.sauna_cilova_teplota', len: 'number.sauna_delka_saunovani', prog: 'select.sauna_program',
-  ready: 'binary_sensor.sauna_pripraveno', heat: 'binary_sensor.sauna_topeni', door: 'binary_sensor.sauna_dvere_otevrene',
-  fault: 'binary_sensor.sauna_porucha', ftxt: 'sensor.sauna_porucha_popis', ack: 'button.sauna_potvrdit_poruchu',
-  online: 'binary_sensor.sauna_stav', left: 'sensor.sauna_zbyva', pwr: 'sensor.sauna_vykon', kwh: 'sensor.sauna_energie_dnes',
-  remote: 'binary_sensor.sauna_start_z_ha_povolen', wk: 'switch.sauna_tydenni_plan', cab: 'button.sauna_kabina_zkontrolovana',
+  sw: 'switch.sauna', light: 'switch.sauna_light', t: 'sensor.sauna_temperature',
+  tgt: 'number.sauna_target_temperature', len: 'number.sauna_session_length', prog: 'select.sauna_program',
+  ready: 'binary_sensor.sauna_ready', heat: 'binary_sensor.sauna_heating', door: 'binary_sensor.sauna_door',
+  fault: 'binary_sensor.sauna_fault', ftxt: 'sensor.sauna_fault_description', ack: 'button.sauna_acknowledge_fault',
+  online: 'binary_sensor.sauna_status', left: 'sensor.sauna_remaining', pwr: 'sensor.sauna_power', kwh: 'sensor.sauna_energy_today',
+  remote: 'binary_sensor.sauna_remote_start_allowed', wk: 'switch.sauna_weekly_plan', cab: 'button.sauna_cabin_checked',
 };
 const SV = {
-  disp: 'binary_sensor.sauna_displej_spojeni', fuse: 'binary_sensor.sauna_napajeni_rele_tepelna_pojistka', volt: 'sensor.sauna_napeti_l1',
-  i1: 'sensor.sauna_proud_l1', i2: 'sensor.sauna_proud_l2', i3: 'sensor.sauna_proud_l3', restart: 'button.sauna_restart',
-  bl: 'light.sauna_display_7_display_backlight', lux: 'sensor.sauna_display_7_room_light', prox: 'sensor.sauna_display_7_panel_proximity',
-  ptemp: 'sensor.sauna_display_7_room_temperature', phum: 'sensor.sauna_display_7_room_humidity',
+  disp: 'binary_sensor.sauna_display_link', fuse: 'binary_sensor.sauna_relay_supply', volt: 'sensor.sauna_voltage_l1',
+  i1: 'sensor.sauna_current_l1', i2: 'sensor.sauna_current_l2', i3: 'sensor.sauna_current_l3', restart: 'button.sauna_restart',
+  bl: 'light.sauna_display_backlight', lux: 'sensor.sauna_display_room_light', prox: 'sensor.sauna_display_proximity',
+  ptemp: 'sensor.sauna_display_room_temperature', phum: 'sensor.sauna_display_room_humidity',
   // statistics (controller) + panel settings (display)
-  sn: 'sensor.sauna_saunovani_dnes', sup: 'sensor.sauna_posledni_nahrati', smax: 'sensor.sauna_max_teplota_dnes',
-  theme: 'select.sauna_display_7_vzhled', abri: 'switch.sauna_display_7_automaticky_jas', bri: 'number.sauna_display_7_jas',
-  night: 'switch.sauna_display_7_nocni_vypnuti_obrazovky', nfrom: 'time.sauna_display_7_nocni_vypnuti_od', nto: 'time.sauna_display_7_nocni_vypnuti_do',
-  pxm: 'number.sauna_display_7_probuzeni_priblizenim', idle: 'number.sauna_display_7_ztlumeni_po', idlep: 'number.sauna_display_7_ztlumeny_jas',
-  soff: 'button.sauna_display_7_vypnout_obrazovku', swake: 'button.sauna_display_7_probudit_obrazovku', prestart: 'button.sauna_display_7_restart',
+  sn: 'sensor.sauna_sessions_today', sup: 'sensor.sauna_last_heat_up', smax: 'sensor.sauna_max_temperature_today',
+  theme: 'select.sauna_display_theme', abri: 'switch.sauna_display_auto_brightness', bri: 'number.sauna_display_brightness',
+  night: 'switch.sauna_display_night_screen_off', nfrom: 'time.sauna_display_night_from', nto: 'time.sauna_display_night_to',
+  pxm: 'number.sauna_display_proximity_wake_distance', idle: 'number.sauna_display_dim_delay', idlep: 'number.sauna_display_dim_brightness',
+  soff: 'button.sauna_display_screen_off', swake: 'button.sauna_display_wake', prestart: 'button.sauna_display_restart',
 };
 // one-off plan (controller): ready at a date + time with a program; also set on the panel
-const OP = { on: 'switch.sauna_jednorazovy_plan', at: 'datetime.sauna_jednorazovy_plan_pripraveno_v', prog: 'select.sauna_jednorazovy_plan_program' };
+const OP = { on: 'switch.sauna_one_off_plan', at: 'datetime.sauna_one_off_plan_time', prog: 'select.sauna_one_off_plan_program' };
 const DAYS = [['po', 'Po', 'Pondělí'], ['ut', 'Út', 'Úterý'], ['st', 'St', 'Středa'], ['ct', 'Čt', 'Čtvrtek'],
               ['pa', 'Pá', 'Pátek'], ['so', 'So', 'Sobota'], ['ne', 'Ne', 'Neděle']];
-const DE = d => ({ on: `switch.sauna_plan_${d}`, time: `time.sauna_plan_${d}_pripraveno_v`, prog: `select.sauna_plan_${d}_program` });
+const DK = { po: 'mon', ut: 'tue', st: 'wed', ct: 'thu', pa: 'fri', so: 'sat', ne: 'sun' };   // entity IDs are English
+const DE = d => ({ on: `switch.sauna_weekly_plan_${DK[d]}`, time: `time.sauna_weekly_plan_${DK[d]}_time`, prog: `select.sauna_weekly_plan_${DK[d]}_program` });
 const PROGS = [['Finská', 90, 120], ['Klasická', 80, 180], ['Jemná', 65, 180], ['Bio', 55, 120]];   // = panel presets
 const C = { acc: '#ff8a00', ok: '#66bb6a', warn: '#ffa726', err: '#ef5350', sec: 'var(--secondary-text-color)' };
 const HEAT_RATE = 1.1;   // °C per minute, same estimate as the panel

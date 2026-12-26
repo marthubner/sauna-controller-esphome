@@ -68,7 +68,7 @@ someone has looked at the sauna.
 
 A start from the panel or from a plan set on the panel needs nothing else. A start from Home Assistant (a remote start)
 needs a cabin check: the controller accepts it only with the door closed and only if nobody has opened the door since
-the cabin was last checked. Using the panel counts as a check, and so does `button.sauna_kabina_zkontrolovana`.
+the cabin was last checked. Using the panel counts as a check, and so does `button.sauna_cabin_checked`.
 The Home Assistant card handles this in one step: its start confirmation ("nothing lies on or near the heater, nobody is
 shut in the cabin") presses the cabin-check button and then starts.
 
@@ -92,7 +92,7 @@ ready; the controller starts early by an estimate: about 1.1 °C per minute from
 least 10 minutes. That rate is a guess so far: the sauna has only been run to about 40 °C.
 
 - **Weekly plan**: per weekday on/off, ready time and program.
-- **One-off plan** ("Naplánovat" on the panel, or `switch.sauna_jednorazovy_plan` + date and time in HA): one start
+- **One-off plan** ("Naplánovat" on the panel, or `switch.sauna_one_off_plan` + date and time in HA): one start
   at a date and time. If the controller was off and comes back more than 30 minutes after that time, the plan is
   dropped rather than starting late. A one-off plan set on the panel counts as a cabin check; one turned on from Home
   Assistant starts only if the cabin check still holds at that moment (see above). The light

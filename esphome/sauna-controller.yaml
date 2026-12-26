@@ -37,6 +37,9 @@ esphome:
   friendly_name: ${friendly_name}
   includes:
     - sauna_programs.h          # programs, heat-up estimate, plan packing - shared with the display
+  devices:                      # HA sub-devices: each plan on its own device page (on/off = controls, details = Nastavení)
+    - {id: dev_week, name: "Sauna – týdenní plán", relation: child}
+    - {id: dev_once, name: "Sauna – jednorázový plán", relation: child}
   on_boot:
     priority: 600
     then:
@@ -522,21 +525,23 @@ switch:
 
   - platform: template                # weekly plan; each day: on/off + ready time + program (also editable on the panel)
     id: wk_on
-    name: Týdenní plán
+    name: 0 Celý týden                  # digits keep weekday order on the HA device page (it sorts by name)
+    device_id: dev_week
     icon: mdi:calendar-week
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
-  - {platform: template, id: wk_en0, name: "Plán Po", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
-  - {platform: template, id: wk_en1, name: "Plán Út", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
-  - {platform: template, id: wk_en2, name: "Plán St", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
-  - {platform: template, id: wk_en3, name: "Plán Čt", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
-  - {platform: template, id: wk_en4, name: "Plán Pá", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
-  - {platform: template, id: wk_en5, name: "Plán So", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
-  - {platform: template, id: wk_en6, name: "Plán Ne", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en0, name: "1 Pondělí", device_id: dev_week, icon: mdi:calendar-clock, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en1, name: "2 Úterý", device_id: dev_week, icon: mdi:calendar-clock, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en2, name: "3 Středa", device_id: dev_week, icon: mdi:calendar-clock, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en3, name: "4 Čtvrtek", device_id: dev_week, icon: mdi:calendar-clock, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en4, name: "5 Pátek", device_id: dev_week, icon: mdi:calendar-clock, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en5, name: "6 Sobota", device_id: dev_week, icon: mdi:calendar-clock, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en6, name: "7 Neděle", device_id: dev_week, icon: mdi:calendar-clock, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
 
   - platform: template                # one-off plan: ready at plan_at (date + time) with plan_p; also set on the panel
     id: plan_on
-    name: Jednorázový plán
+    name: Zapnuto
+    device_id: dev_once
     icon: mdi:calendar-star
     lambda: return id(g_plan_on);
     turn_on_action:                     # from HA: a remote start, needs the cabin check (src 2); a past time = next one
@@ -557,24 +562,24 @@ select:
       return std::string(id(prog_sel).option_at(p));
     set_action:
       - script.execute: {id: apply_prog, p: !lambda 'return (int) id(prog_sel).index_of(x).value_or(0);'}
-  - {platform: template, id: wk_p0, name: "Plán Po – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
-  - {platform: template, id: wk_p1, name: "Plán Út – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
-  - {platform: template, id: wk_p2, name: "Plán St – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
-  - {platform: template, id: wk_p3, name: "Plán Čt – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
-  - {platform: template, id: wk_p4, name: "Plán Pá – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
-  - {platform: template, id: wk_p5, name: "Plán So – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
-  - {platform: template, id: wk_p6, name: "Plán Ne – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
-  - {platform: template, id: plan_p, name: "Jednorázový plán – program", entity_category: config, icon: mdi:playlist-check, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p0, name: "1 Pondělí – program", device_id: dev_week, entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p1, name: "2 Úterý – program", device_id: dev_week, entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p2, name: "3 Středa – program", device_id: dev_week, entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p3, name: "4 Čtvrtek – program", device_id: dev_week, entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p4, name: "5 Pátek – program", device_id: dev_week, entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p5, name: "6 Sobota – program", device_id: dev_week, entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p6, name: "7 Neděle – program", device_id: dev_week, entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: plan_p, name: "Program", device_id: dev_once, entity_category: config, icon: mdi:playlist-check, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
 
 datetime:
-  - {platform: template, id: wk_t0, type: time, name: "Plán Po – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
-  - {platform: template, id: wk_t1, type: time, name: "Plán Út – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
-  - {platform: template, id: wk_t2, type: time, name: "Plán St – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
-  - {platform: template, id: wk_t3, type: time, name: "Plán Čt – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
-  - {platform: template, id: wk_t4, type: time, name: "Plán Pá – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
-  - {platform: template, id: wk_t5, type: time, name: "Plán So – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
-  - {platform: template, id: wk_t6, type: time, name: "Plán Ne – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
-  - {platform: template, id: plan_at, type: datetime, name: "Jednorázový plán – připraveno v", entity_category: config, icon: mdi:clock-check-outline, optimistic: true, restore_value: true, initial_value: "2026-01-01 19:00:00"}
+  - {platform: template, id: wk_t0, type: time, name: "1 Pondělí – připraveno v", device_id: dev_week, entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t1, type: time, name: "2 Úterý – připraveno v", device_id: dev_week, entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t2, type: time, name: "3 Středa – připraveno v", device_id: dev_week, entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t3, type: time, name: "4 Čtvrtek – připraveno v", device_id: dev_week, entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t4, type: time, name: "5 Pátek – připraveno v", device_id: dev_week, entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t5, type: time, name: "6 Sobota – připraveno v", device_id: dev_week, entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t6, type: time, name: "7 Neděle – připraveno v", device_id: dev_week, entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: plan_at, type: datetime, name: "Připraveno v", device_id: dev_once, entity_category: config, icon: mdi:clock-check-outline, optimistic: true, restore_value: true, initial_value: "2026-01-01 19:00:00"}
 
 button:
   - platform: template

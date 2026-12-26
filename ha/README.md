@@ -19,8 +19,8 @@ The entity IDs are fixed at the top of the file (`E`, `SV`). They match the firm
 (`friendly_name: Sauna`), see [../docs/ha-entities.md](../docs/ha-entities.md).
 
 **Starting from the card** asks for a confirmation first (an overlay, the card does not move): that nothing lies on or
-near the heater and nobody is shut in the cabin. Confirming presses `button.sauna_kabina_zkontrolovana` (the cabin check)
+near the heater and nobody is shut in the cabin. Confirming presses `button.sauna_cabin_checked` (the cabin check)
 and then starts. With the door open the start button is disabled.
 
 History charts (temperature, power, phase currents) are left to standard cards, for example `apexcharts-card` with
-`switch.sauna_sauna` and `sensor.sauna_teplota_v_saune`.
+`switch.sauna` and `sensor.sauna_temperature`.
