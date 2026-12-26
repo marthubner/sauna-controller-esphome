@@ -564,7 +564,7 @@ select:
   - {platform: template, id: wk_p4, name: "Plán Pá – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
   - {platform: template, id: wk_p5, name: "Plán So – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
   - {platform: template, id: wk_p6, name: "Plán Ne – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
-  - {platform: template, id: plan_p, name: "Jednorázový plán – program", icon: mdi:playlist-check, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: plan_p, name: "Jednorázový plán – program", entity_category: config, icon: mdi:playlist-check, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
 
 datetime:
   - {platform: template, id: wk_t0, type: time, name: "Plán Po – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
@@ -574,7 +574,7 @@ datetime:
   - {platform: template, id: wk_t4, type: time, name: "Plán Pá – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
   - {platform: template, id: wk_t5, type: time, name: "Plán So – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
   - {platform: template, id: wk_t6, type: time, name: "Plán Ne – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
-  - {platform: template, id: plan_at, type: datetime, name: "Jednorázový plán – připraveno v", icon: mdi:clock-check-outline, optimistic: true, restore_value: true, initial_value: "2026-01-01 19:00:00"}
+  - {platform: template, id: plan_at, type: datetime, name: "Jednorázový plán – připraveno v", entity_category: config, icon: mdi:clock-check-outline, optimistic: true, restore_value: true, initial_value: "2026-01-01 19:00:00"}
 
 button:
   - platform: template
