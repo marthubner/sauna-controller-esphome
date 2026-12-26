@@ -1,0 +1,577 @@
+# Sauna display - core: hardware, fonts, controller link, Home Assistant data.
+# A design file (packages/sauna-design-d.yaml) adds the scripts + LVGL layout;
+# both designs use the same widget ids for the data labels, so the HA handlers here serve both.
+#
+# The controller (ESP32-C6) owns the sauna: temperature, heating, timer, power, door, all safety. The display only
+# shows its state and sends what the user changed (UART link, see packet_transport). No simulation: without the
+# controller the panel says so and the sauna controls do nothing.
+#  - Home Assistant data: outdoor weather and the house's water-leak sensors (entity IDs below: change them for your house).
+#  - Wi-Fi: no credentials in the firmware. After flashing, connect via the hotspot
+#    "Sauna Display Setup" (captive portal) or web.esphome.io -> Connect -> Configure Wi-Fi.
+#
+# Layout 800x480: status bar (top), 4 pages, tab bar (bottom). No circular widgets on purpose:
+# the 7" panel has non-square pixels and would draw circles as ellipses.
+
+# Typography defaults (IPS 5"). The 7" TN board overrides them with heavier/larger secondary text.
+substitutions:
+  prox_m: "0.5"      # wake when someone is closer than this (m) to the panel (0.8 until 2026-12-25: woke too eagerly)
+  w_cap: "600"
+  s_cap: "14"
+  w_body: "400"
+  s_body: "18"
+  s_bodyb: "20"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: 300           # after LVGL (400), BEFORE Wi-Fi (250): startup waits for Wi-Fi, the panel must not show
+    then:                   # the light theme at full brightness meanwhile
+      - lambda: |-
+          id(g_bright) = id(g_bright_m);
+          sui::pal_l() = {${c_bg}, ${c_s1}, ${c_s2}, ${c_s3}, ${c_div}, ${c_t1}, ${c_t2}, ${c_t3}, ${c_t4}, ${c_off}, ${c_acc}, ${c_acc_p}, ${c_on_acc}, ${c_ok}, ${c_err}, ${c_info}, ${c_warn}, ${c_ic1}, ${c_ic2}, ${c_ic3}, ${c_ic4}};
+          sui::pal_d() = {${d_bg}, ${d_s1}, ${d_s2}, ${d_s3}, ${d_div}, ${d_t1}, ${d_t2}, ${d_t3}, ${d_t4}, ${d_off}, ${d_acc}, ${d_acc_p}, ${d_on_acc}, ${d_ok}, ${d_err}, ${d_info}, ${d_warn}, ${d_ic1}, ${d_ic2}, ${d_ic3}, ${d_ic4}};
+      - script.execute: theme_apply
+      - light.turn_on: {id: backlight, brightness: !lambda 'return id(g_bright) / 100.0f;', transition_length: 0s}   # starts OFF
+      - script.execute: ui_refresh
+      - script.execute: {id: nav, idx: 0}
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240: y
+      CONFIG_ESP32S3_DATA_CACHE_64KB: y
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: y
+      CONFIG_SPIRAM_RODATA: y
+      CONFIG_ESP32S3_DATA_CACHE_LINE_64B: y        # better PSRAM throughput (Espressif RGB-LCD advice)
+      CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB: y
+      CONFIG_COMPILER_OPTIMIZATION_PERF: y          # -O2 instead of -Os
+      # Wi-Fi/lwIP buffers may go to PSRAM: the RGB panel + LVGL leave too little internal RAM and
+      # the soft-AP start crashed with a NULL allocation (LoadProhibited in ieee80211_hostap_attach)
+      CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: y
+      CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "4096"
+      CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL: "65536"
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  hardware_uart: UART0                  # logs over the USB-C (CH340) port
+  level: INFO                           # DEBUG prints every sensor update over 115200 baud and stalls the loop
+  logs:
+    lvgl: WARN
+
+api:
+  encryption:
+    key: ${api_key}
+
+ota:
+  - platform: esphome
+    on_begin:                            # fbr1: free the I2C bus for the transfer (OTA uploads stalled otherwise)
+      - component.suspend: prox
+      - component.suspend: lux_sensor
+      - component.suspend: room_sht
+    on_error:
+      - component.resume: prox
+      - component.resume: lux_sensor
+      - component.resume: room_sht
+
+wifi:
+  power_save_mode: none
+  ap:
+    ssid: Sauna Display Setup
+
+captive_portal:
+
+improv_serial:
+
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: Europe/Prague
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Prague
+
+# ------------------------------------------------------------------ hardware
+# ---- link to the controller (P4/P5 header: IO17 TX, IO18 RX, 115200 Bd, packet_transport; must match the controller)
+uart:
+  - id: uart_ctl
+    tx_pin: GPIO17
+    rx_pin: GPIO18
+    baud_rate: 115200
+
+packet_transport:
+  - platform: uart
+    uart_id: uart_ctl
+    update_interval: 2s
+    ping_pong_enable: false               # off: it kept rejecting the data on this wired link (2026-12-23)
+    encryption: !secret link_encryption_key
+    sensors: [req_on, req_src, req_target, req_len, req_light, req_prog, req_wk, req_test, req_mask, req_seq]   # req_seq LAST: the controller acts on it, the values must already be in
+    providers:
+      - name: sauna-controller
+        encryption: !secret link_encryption_key
+
+i2c:
+  sda: GPIO19
+  scl: GPIO20
+  frequency: 400kHz
+  id: bus_a
+
+touchscreen:
+  - platform: gt911
+    id: touch
+    i2c_id: bus_a
+    update_interval: 16ms               # default 50 ms felt laggy
+    on_touch:
+      - lambda: 'id(g_tx) = touch.x; id(g_ty) = touch.y; id(g_tn) += 1;'   # Diagnostika
+      - if:
+          condition: {lambda: 'return id(g_scr_off) == 0;'}   # screen switched off: the tap wakes it (scr_blank)
+          then:
+            - light.turn_on:
+                id: backlight
+                brightness: !lambda return id(g_bright) / 100.0f;
+
+display:
+  - platform: mipi_rgb
+    model: ${display_model}
+    pclk_frequency: ${pclk}             # per board, see the board file
+    hsync_front_porch: ${hfp}
+    vsync_front_porch: ${vfp}
+    id: main_display
+    update_interval: never
+    auto_clear_enabled: false
+
+output:
+  - platform: ledc
+    pin: GPIO2
+    frequency: ${bl_freq}
+    id: backlight_pwm
+    min_power: 0.03          # keeps 10 % on the slider visible
+    max_power: ${bl_max}
+    zero_means_zero: true
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: Display Backlight
+    output: backlight_pwm
+    restore_mode: ALWAYS_OFF             # switched on at boot (priority 300) with the saved level
+    default_transition_length: 400ms
+    gamma_correct: 1.0       # linear: the default 2.8 made 50 % on the slider almost black
+
+# ------------------------------------------------------------------ fonts
+font:
+  - {file: "fonts/Inter-${w_cap}-tnum.ttf", id: f_cap,   size: "${s_cap}", glyphsets: [GF_Latin_Core], glyphs: "°·–→", bpp: 4}
+  - {file: "fonts/Inter-${w_body}-tnum.ttf", id: f_body,  size: "${s_body}", glyphsets: [GF_Latin_Core], glyphs: "°·–→", bpp: 4}
+  - {file: "fonts/Inter-600-tnum.ttf", id: f_bodyb, size: "${s_bodyb}", glyphsets: [GF_Latin_Core], glyphs: "°·–→", bpp: 4}
+  - {file: "fonts/Inter-700-tnum.ttf", id: f_h2,    size: 28, glyphsets: [GF_Latin_Core], glyphs: "°·–→", bpp: 4}
+  - {file: "fonts/Inter-700-tnum.ttf", id: f_h1,    size: 40, glyphs: "0123456789,.-–:°C %barzhkW", bpp: 4}
+  - {file: "fonts/Inter-600-tnum.ttf", id: f_unit,  size: 40, glyphs: "°C", bpp: 4}
+  - {file: "fonts/Inter-300-tnum.ttf", id: f_timer, size: 120, glyphs: "0123456789:-–", bpp: 4}
+  - {file: "fonts/Inter-800-tnum.ttf", id: f_huge,  size: 156, glyphs: "0123456789-–", bpp: 4}
+  - file:
+      type: web
+      url: https://cdnjs.cloudflare.com/ajax/libs/MaterialDesign-Webfont/7.4.47/fonts/materialdesignicons-webfont.ttf
+    id: i_s
+    size: 24
+    bpp: 4
+    glyphs: &icons
+      - "\U000F0238"   # fire
+      - "\U000F06E8"   # lightbulb-on
+      - "\U000F0336"   # lightbulb-outline
+      - "\U000F05A9"   # wifi
+      - "\U000F05AA"   # wifi-off
+      - "\U000F07D0"   # home-assistant
+      - "\U000F081B"   # door-closed
+      - "\U000F081C"   # door-open
+      - "\U000F050F"   # thermometer
+      - "\U000F058E"   # water-percent
+      - "\U000F09A1"   # shower-head
+      - "\U000F0594"   # weather-night
+      - "\U000F0590"   # weather-cloudy
+      - "\U000F0591"   # weather-fog
+      - "\U000F0592"   # weather-hail
+      - "\U000F0593"   # weather-lightning
+      - "\U000F067E"   # weather-lightning-rainy
+      - "\U000F0595"   # weather-partly-cloudy
+      - "\U000F0F31"   # weather-night-partly-cloudy
+      - "\U000F0596"   # weather-pouring
+      - "\U000F0597"   # weather-rainy
+      - "\U000F0598"   # weather-snowy
+      - "\U000F067F"   # weather-snowy-rainy
+      - "\U000F0599"   # weather-sunny
+      - "\U000F059D"   # weather-windy
+      - "\U000F051B"   # timer-outline
+      - "\U000F0241"   # flash
+      - "\U000F06A1"   # home-outline
+      - "\U000F1542"   # tune-variant
+      - "\U000F08BB"   # cog-outline
+      - "\U000F0565"   # shield-check
+      - "\U000F05D6"   # alert-circle-outline
+      - "\U000F0425"   # power
+      - "\U000F0374"   # minus
+      - "\U000F0415"   # plus
+      - "\U000F1502"   # water-alert
+      - "\U000F1504"   # water-check
+      - "\U000F032A"   # leaf
+      - "\U000F029A"   # gauge
+      - "\U000F05E1"   # check-circle-outline
+      - "\U000F1319"   # kettle-steam
+      - "\U000F09F0"   # flower-outline
+      - "\U000F0CD1"   # spa
+      - "\U000F0849"   # account-group
+      - "\U000F059B"   # weather-sunset-down
+      - "\U000F0438"   # radiator
+      - "\U000F0F92"   # water-boiler
+  - file:
+      type: web
+      url: https://cdnjs.cloudflare.com/ajax/libs/MaterialDesign-Webfont/7.4.47/fonts/materialdesignicons-webfont.ttf
+    id: i_m
+    size: 36
+    bpp: 4
+    glyphs: *icons
+  - file:
+      type: web
+      url: https://cdnjs.cloudflare.com/ajax/libs/MaterialDesign-Webfont/7.4.47/fonts/materialdesignicons-webfont.ttf
+    id: i_l
+    size: 64
+    bpp: 4
+    glyphs: *icons
+
+# ------------------------------------------------------------------ display state (mirrors the controller)
+globals:
+  - {id: g_on,       type: bool,  initial_value: "false"}
+  - {id: g_heater,   type: bool,  initial_value: "false"}
+  - {id: g_ready,    type: bool,  initial_value: "false"}
+  - {id: g_light,    type: bool,  initial_value: "false"}
+  - {id: g_door_open, type: bool, initial_value: "false"}
+  - {id: g_temp,     type: float, initial_value: "NAN"}      # NaN = unknown (no controller / no cabin sensor)
+  - {id: g_target,   type: int,   initial_value: "85"}
+  - {id: g_len_min,  type: int,   initial_value: "120"}      # session length
+  - {id: g_left_s,   type: float, initial_value: "0"}        # session time left
+  - {id: g_power,    type: float, initial_value: "0"}
+  - {id: g_bright,   type: int,   initial_value: "100"}                       # level in use (auto changes it: not saved)
+  - {id: g_bright_m, type: int,   initial_value: "100", restore_value: true}  # level chosen with the buttons
+  - {id: g_scr_off,  type: int,   initial_value: "0"}    # backlight switched off: 1 by hand, 2 night - a tap wakes it
+  - {id: g_paused,   type: bool,  initial_value: "false"}  # controller state 3 (door open > 10 s)
+  - {id: g_cabin_req, type: bool, initial_value: "false"}  # one-shot: user confirmed the cabin is safe (mask bit 8)
+  - {id: g_online_ms, type: uint32_t, initial_value: "0"} # millis() when the controller came online (no stale toasts)
+  - {id: g_ctl, type: bool, initial_value: "false"}      # controller connected -> real data
+  - {id: g_ctl_rx, type: uint32_t, initial_value: "0"}  # millis() of the last state packet from the controller
+  - {id: g_req_seq, type: int, initial_value: "0"}
+  - {id: g_test_req, type: int, initial_value: "-1"}   # relay click test to send: 0 stop, 1..4 = GPIO20..23 (-1 none)
+  - {id: g_test_on, type: int, initial_value: "0"}     # relay the controller is testing now (0 none)
+  # what the controller last reported for the user-settable values: a request is sent only when the user changed one
+  - {id: g_sh_on, type: int, initial_value: "-1"}
+  - {id: g_sh_tgt, type: int, initial_value: "-1"}
+  - {id: g_sh_len, type: int, initial_value: "-1"}
+  - {id: g_sh_light, type: int, initial_value: "-1"}
+  - {id: g_prog, type: int, initial_value: "0"}           # program 0 Finská 1 Klasická 2 Jemná 3 Bio (from the controller)
+  - {id: g_sh_prog, type: int, initial_value: "-1"}
+  - {id: g_wk, type: 'std::array<int, 7>', initial_value: '{0, 0, 0, 0, 0, 0, 0}'}   # weekly plan per day: bit16 on, bits12-13 program, bits0-11 minute
+  - {id: g_sh_wk, type: 'std::array<int, 7>', initial_value: '{0, 0, 0, 0, 0, 0, 0}'}
+  - {id: g_wk_on, type: bool, initial_value: "false"}
+  - {id: g_sh_wk_on, type: bool, initial_value: "false"}
+  - {id: g_out, type: float, initial_value: "NAN"}       # outdoor temperature (HA weather, via the controller)
+  # panel sensors (SHT40, VEML7700, VL53L0X) - placeholders until they are wired; the UI shows "čidlo nepřipojeno"
+  - {id: g_room_t, type: float, initial_value: "NAN"}
+  - {id: g_tx, type: int, initial_value: "-1"}            # last touch (Diagnostika)
+  - {id: g_ty, type: int, initial_value: "-1"}
+  - {id: g_tn, type: int, initial_value: "0"}
+  - {id: g_vl_rst, type: int, initial_value: "0"}         # VL53L0X stuck-read restarts since boot
+  - {id: g_sht_ms, type: uint32_t, initial_value: "0"}    # last SHT40 reading
+  - {id: g_room_h, type: float, initial_value: "NAN"}
+  - {id: g_lux, type: float, initial_value: "NAN"}
+  - {id: g_theme, type: int, initial_value: "0", restore_value: true}    # 0 light · 1 dark · 2 auto (dark while the sun is down, from HA sun.sun)
+  - {id: g_dark_auto, type: bool, initial_value: "false", restore_value: true}   # what auto decided (kept: no light flash at boot)
+  - {id: g_auto_bri, type: bool, initial_value: "false", restore_value: true}   # brightness follows the room light
+  - {id: g_ack, type: bool, initial_value: "false"}       # user asked to acknowledge the fault (one-shot)
+  - {id: g_req_ms, type: uint32_t, initial_value: "0"}   # millis() of the last request (0 = none pending)
+  - {id: g_req_src, type: int, initial_value: "0"}       # 0 panel, 1 schedule
+  - {id: g_fault, type: int, initial_value: "0"}
+  - {id: g_kwh,      type: float, initial_value: "0"}
+  - {id: g_heat_s,   type: float, initial_value: "0"}
+
+interval:
+  # VL53L0X stuck-measurement watchdog (stock driver bug, see sauna_vl53.h): a read is busy ~35-70 ms every 250 ms.
+  # Stuck = busy in every check for 2 s AND at least 15 checks (a loop stall at boot / OTA is not a stuck read).
+  # Checked every 100 ms: the old 500 ms check could lock in phase with the 250 ms reads and see a normal read
+  # as "busy" every time -> false restarts.
+  - interval: 100ms
+    then:
+      - lambda: |-
+          static int busy_n = 0; static uint32_t t0 = 0;
+          if (!VL53Unstick::busy(id(prox))) { busy_n = 0; return; }
+          if (busy_n++ == 0) t0 = millis();
+          if (busy_n >= 15 && millis() - t0 >= 2000) {
+            ESP_LOGW("prox", "VL53L0X measurement stuck %u ms - restarting it", millis() - t0);
+            VL53Unstick::reset(id(prox)); busy_n = 0; id(g_vl_rst) += 1;
+          }
+  - interval: 1s
+    then:
+      # ---- link: requests to the controller. Sent only when the USER changed something (the g_sh_* shadows hold what
+      #      the controller reported), so controller/HA changes are never echoed back. 5 s after a request the panel
+      #      re-syncs to the controller's real state and says why, if a start was refused.
+      - lambda: |-
+          if (id(g_ctl) && millis() - id(g_ctl_rx) > 10000) {
+            id(g_ctl) = false; ESP_LOGW("link", "controller offline (no state for 10 s)");
+            id(show_banner).execute(std::string("Spojení s řídicí jednotkou ztraceno"), ${c_err});
+          }
+          if (!id(g_ctl)) {                             // nothing is known without the controller
+            id(g_temp) = NAN; id(g_power) = 0; id(g_heater) = false; id(g_on) = false; id(g_ready) = false; id(g_fault) = 0;
+            return;
+          }
+          // read-only states: mirror them every second (an edge-triggered copy alone could be missed right after boot,
+          // when the first packet arrives before the controller counts as online -> the door showed "zavřené")
+          if (id(c_door).has_state()) id(g_door_open) = id(c_door).state;
+          if (id(c_heat).has_state()) id(g_heater) = id(c_heat).state;
+          bool pend = id(g_on) != id(g_sh_on) || id(g_target) != id(g_sh_tgt) || id(g_len_min) != id(g_sh_len) ||
+                      id(g_light) != id(g_sh_light) || id(g_prog) != id(g_sh_prog) || id(g_wk_on) != id(g_sh_wk_on) || id(g_ack) || id(g_cabin_req);
+          for (int i = 0; i < 7; i++) pend |= id(g_wk)[i] != id(g_sh_wk)[i];
+          // fast tapping: the controller's echo of an older request must not undo newer taps -> the c_* handlers ignore
+          // echoes while a request is in flight (g_req_ms); 5 s after the LAST request one re-sync takes its real state
+          if (id(g_req_ms) && millis() - id(g_req_ms) > 5000 && !pend) {
+            id(g_req_ms) = 0;
+            const bool wanted = id(g_on);
+            id(ctl_sync).execute();
+            if (wanted && !id(g_on)) {
+              static const char *ft[7] = {"", "čidlo teploty nefunguje", "přehřátí", "teplota nerostla", "tepelná pojistka / napájení relé",
+                                           "relé nevypnulo – volejte servis", "výpadek fáze nebo spirály"};
+              std::string why;
+              if (id(g_fault) > 0) why = std::string("porucha – ") + (id(g_fault) < 7 ? ft[id(g_fault)] : "?");
+              else if (id(g_door_open)) why = "otevřené dveře";
+              else why = "řídicí jednotka start odmítla";
+              id(show_banner).execute(std::string("Sauna se nezapnula: ") + why, ${c_err});
+            }
+          }
+          if (id(g_req_seq) == 0) id(g_req_seq) = 1 + esp_random() % 1000000;   // never repeat the last seq after a reboot
+          const int on = id(g_on), tgt = id(g_target), len = id(g_len_min), light = id(g_light);
+          bool wk_diff = id(g_wk_on) != id(g_sh_wk_on);
+          for (int i = 0; i < 7; i++) wk_diff |= id(g_wk)[i] != id(g_sh_wk)[i];
+          if (on == id(g_sh_on) && tgt == id(g_sh_tgt) && len == id(g_sh_len) && light == id(g_sh_light) &&
+              id(g_prog) == id(g_sh_prog) && !wk_diff && !id(g_ack) && id(g_test_req) < 0 && !id(g_cabin_req)) return;
+          int wk = -1;                                  // one weekly-plan change per request (day 7 = plan on/off)
+          if (id(g_wk_on) != id(g_sh_wk_on)) wk = (7 << 17) | (id(g_wk_on) ? 65536 : 0);
+          else for (int i = 0; i < 7; i++) if (id(g_wk)[i] != id(g_sh_wk)[i]) { wk = (i << 17) | id(g_wk)[i]; break; }
+          const int mask = (on != id(g_sh_on)) | (tgt != id(g_sh_tgt)) << 1 | (len != id(g_sh_len)) << 2 | (light != id(g_sh_light)) << 3
+                         | (id(g_prog) != id(g_sh_prog)) << 4 | (wk >= 0) << 5 | id(g_ack) << 6 | (id(g_test_req) >= 0) << 7 | id(g_cabin_req) << 8;
+          if (id(g_test_req) >= 0) { id(req_test).publish_state(id(g_test_req)); id(g_test_req) = -1; }
+          if (wk >= 0) {
+            const int d = wk >> 17;
+            if (d == 7) id(g_sh_wk_on) = id(g_wk_on); else id(g_sh_wk)[d] = id(g_wk)[d];
+            id(req_wk).publish_state(wk);
+          }
+          id(g_sh_prog) = id(g_prog); id(req_prog).publish_state(id(g_prog));
+          id(g_ack) = false; id(g_cabin_req) = false;
+          id(g_sh_on) = on; id(g_sh_tgt) = tgt; id(g_sh_len) = len; id(g_sh_light) = light;
+          id(req_mask).publish_state(mask);
+          id(req_on).publish_state(on); id(req_src).publish_state(id(g_req_src)); id(req_target).publish_state(tgt);
+          id(req_len).publish_state(len); id(req_light).publish_state(light);
+          id(g_req_seq) += 1;
+          id(req_seq).publish_state(id(g_req_seq));
+          id(g_req_ms) = millis();
+          ESP_LOGI("link", "request #%d mask %d: on=%d src=%d target=%d len=%d light=%d", id(g_req_seq), mask, on, id(g_req_src), tgt, len, light);
+      - script.execute: ui_refresh
+
+# ------------------------------------------------------------------ Home Assistant (entities of the house: change them for yours)
+# Only the leak sensors: no tile, they raise a pop-up warning when one of them triggers.
+sensor:
+  # ---- panel sensors on the display's I2C bus (IO19 SDA / IO20 SCL, shared with the GT911)
+  - platform: veml7700
+    i2c_id: bus_a
+    address: 0x10
+    id: lux_sensor
+    update_interval: 500ms
+    auto_mode: false                     # auto-gain re-measures up to several times per reading -> seconds of lag
+    gain: 1X                             # fixed: 0.06 lx resolution, up to ~3800 lx - plenty indoors
+    integration_time: 100ms
+    ambient_light:
+      name: Room Light
+      id: room_lux
+      filters:
+        - throttle: 2s                   # HA / log; on_raw_value below still sees every reading
+      on_raw_value:
+        then:
+          - lambda: |-
+              id(g_lux) = x;                                        // (the auto theme follows the sun now: ha_sun_el)
+              if (!id(g_auto_bri) || std::isnan(x)) return;
+              // asymmetric (2026-12-25): brighter FAST (light switched on: ~1 s), darker SLOW (room light averaged over
+              // 8 s, in log space, + 2 s hold) - a lamp going off or a shadow must not dim it at once
+              auto lvl_of = [](float lx) {                          // same range as the buttons: <= 5 lx -> 10 %, >= 300 lx -> 100 %
+                const float f = std::log10(std::max(lx, 5.0f) / 5.0f) / std::log10(60.0f);
+                return (10 + (int) std::lround(90.0f * std::min(1.0f, f)) + 2) / 5 * 5; };   // 5 % steps
+              static float hist[16]; static uint8_t hn = 0, hi = 0; static float prev = NAN;
+              hist[hi] = std::log10(std::max(x, 0.1f)); hi = (hi + 1) % 16; if (hn < 16) hn++;
+              float avg = 0; for (int i = 0; i < hn; i++) avg += hist[i]; avg /= hn;
+              const int up = lvl_of(std::isnan(prev) ? x : std::min(x, prev));   // last 2 readings (~1 s) both bright
+              const int down = lvl_of(std::pow(10.0f, avg));
+              prev = x;
+              static bool applied = false; static uint8_t hold = 0;
+              int b;
+              if (!applied) b = up;                                 // first reading after boot: apply at once
+              else if (up > id(g_bright)) { b = up; hold = 0; }
+              else if (down < id(g_bright)) { if (++hold < 4) return; b = down; hold = 0; }
+              else { hold = 0; return; }
+              const bool brighter = b > id(g_bright);
+              id(g_bright) = b; applied = true;
+              if (id(g_scr_off)) return;                            // switched off: keep it dark
+              const float lvl = b / 100.0f;
+              auto call = id(backlight).turn_on();
+              call.set_brightness(lv_disp_get_inactive_time(NULL) > 45000 ? std::min(0.35f, lvl) : lvl);
+              call.set_transition_length(brighter ? 300 : 2000);   // up quick, down as a slow fade
+              call.perform();
+  # auto theme (Vzhled: Automaticky) follows the sun, not the room light (2026-12-25): dark below -3° elevation
+  # (after sunset, in civil dusk), light again above -1°. Last decision is kept (g_dark_auto restored) while HA is away.
+  - platform: homeassistant
+    id: ha_sun_el
+    entity_id: sun.sun
+    attribute: elevation
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            if (std::isnan(x)) return;
+            const bool want = id(g_dark_auto) ? x < -1.0f : x < -3.0f;
+            if (want == id(g_dark_auto)) return;
+            id(g_dark_auto) = want;
+            if (id(g_theme) == 2) id(theme_apply).execute();
+  - platform: sht4x                    # room temperature / humidity in front of the sauna (I2C 0x44, VIN = 3.3 V)
+    id: room_sht
+    i2c_id: bus_a
+    address: 0x44
+    update_interval: 10s
+    temperature:
+      name: Room Temperature
+      id: room_t
+      accuracy_decimals: 1
+      on_value: {then: [lambda: 'id(g_room_t) = x; id(g_sht_ms) = millis();']}
+    humidity:
+      name: Room Humidity
+      id: room_h
+      accuracy_decimals: 0
+      on_value: {then: [lambda: 'id(g_room_h) = x;']}
+  - platform: vl53l0x                   # proximity: someone in front of the panel wakes it, no touch needed
+    i2c_id: bus_a
+    address: 0x29
+    id: prox
+    name: Panel Proximity
+    update_interval: 250ms
+    long_range: false                    # 2026-12-25: long range + signal limit 0.1 tried: false 0.25 m readings at 1.2 m -> reverted
+    timeout: 50ms                        # fbr1: a lost result must not block the driver for long                        # fbr1: a lost result must not block the driver for long
+    filters:
+      - lambda: 'return x < 0.03f ? NAN : x;'   # 0.00 = the driver passing a failed measurement through (fbr1): show as "nothing"
+      - throttle: 1s                     # HA / log get one value a second; on_raw_value still sees every reading
+    on_raw_value:
+      then:
+        - lambda: |-
+            // < 3 cm = a failed measurement: the stock driver passes the sensor's error result through as 0.00 m (fbr1)
+            static uint8_t near = 0;
+            const bool valid = !std::isnan(x) && x >= 0.03f;
+            near = (valid && x < ${prox_m}) ? std::min(near + 1, 10) : 0;
+            static uint8_t away = 0; away = near ? 0 : std::min(away + 1, 20);
+            if (away >= 8) id(g_prox_hold) = false;      // nobody near for 2 s: proximity may wake the panel again
+            if (near >= 2) id(prox_wake).execute();     // 2 readings in a row (~0.5 s): no wake on a stray reflection
+  # ---- link: requests to the controller (published by the shadow-diff in the 1 s tick)
+  - {platform: template, id: req_seq, internal: true, update_interval: never}
+  - {platform: template, id: req_on, internal: true, update_interval: never}
+  - {platform: template, id: req_src, internal: true, update_interval: never}
+  - {platform: template, id: req_target, internal: true, update_interval: never}
+  - {platform: template, id: req_len, internal: true, update_interval: never}
+  - {platform: template, id: req_light, internal: true, update_interval: never}
+  - {platform: template, id: req_prog, internal: true, update_interval: never}
+  - {platform: template, id: req_wk, internal: true, update_interval: never}
+  - {platform: template, id: req_test, internal: true, update_interval: never}   # service page relay click test
+  - {platform: template, id: req_mask, internal: true, update_interval: never}   # which fields the user changed
+  # ---- link: state from the controller -> display model (globals)
+  - {platform: packet_transport, id: c_temp, provider: sauna-controller, remote_id: t_cabin, internal: true, on_value: {then: [lambda: 'if (id(g_ctl)) id(g_temp) = x;']}}
+  # target/len/state: taken over only when the CONTROLLER's value changes - every 2 s packet repeats them and would
+  # otherwise undo a tap before the 1 s tick has sent it
+  - {platform: packet_transport, id: c_target, provider: sauna-controller, remote_id: s_target, internal: true, on_value: {then: [lambda: 'static float l = NAN; if (std::isnan(x) || x == l) return; l = x; if (id(g_ctl) && !id(g_req_ms) && id(g_target) == id(g_sh_tgt)) id(g_target) = id(g_sh_tgt) = (int) x;']}}
+  - {platform: packet_transport, id: c_len, provider: sauna-controller, remote_id: s_len, internal: true, on_value: {then: [lambda: 'static float l = NAN; if (std::isnan(x) || x == l) return; l = x; if (id(g_ctl) && !id(g_req_ms) && id(g_len_min) == id(g_sh_len)) id(g_len_min) = id(g_sh_len) = (int) x;']}}
+  - {platform: packet_transport, id: c_left, provider: sauna-controller, remote_id: s_left, internal: true, on_value: {then: [lambda: 'if (id(g_ctl) && !id(g_req_ms) && id(g_len_min) == id(g_sh_len)) id(g_left_s) = x * 60;']}}
+  - {platform: packet_transport, id: c_power, provider: sauna-controller, remote_id: p_total, internal: true, on_value: {then: [lambda: 'if (id(g_ctl)) id(g_power) = x / 1000.0f;']}}
+  - {platform: packet_transport, id: c_kwh, provider: sauna-controller, remote_id: e_today, internal: true, on_value: {then: [lambda: 'if (id(g_ctl)) id(g_kwh) = x;']}}
+  - {platform: packet_transport, id: c_onmin, provider: sauna-controller, remote_id: s_on_min, internal: true, on_value: {then: [lambda: 'if (id(g_ctl)) id(g_heat_s) = x * 60;']}}
+  - {platform: packet_transport, id: c_prog, provider: sauna-controller, remote_id: s_prog, internal: true, on_value: {then: [lambda: 'static float l = NAN; if (std::isnan(x) || x == l) return; l = x; if (id(g_ctl) && !id(g_req_ms) && id(g_prog) == id(g_sh_prog)) id(g_prog) = id(g_sh_prog) = (int) x;']}}
+  - {platform: packet_transport, id: c_wk0, provider: sauna-controller, remote_id: s_wk0, internal: true, on_value: {then: [lambda: 'static float l = NAN; if (std::isnan(x) || x == l) return; l = x; if (id(g_ctl) && !id(g_req_ms) && id(g_wk)[0] == id(g_sh_wk)[0]) id(g_wk)[0] = id(g_sh_wk)[0] = (int) x;']}}
+  - {platform: packet_transport, id: c_wk1, provider: sauna-controller, remote_id: s_wk1, internal: true, on_value: {then: [lambda: 'static float l = NAN; if (std::isnan(x) || x == l) return; l = x; if (id(g_ctl) && !id(g_req_ms) && id(g_wk)[1] == id(g_sh_wk)[1]) id(g_wk)[1] = id(g_sh_wk)[1] = (int) x;']}}
+  - {platform: packet_transport, id: c_wk2, provider: sauna-controller, remote_id: s_wk2, internal: true, on_value: {then: [lambda: 'static float l = NAN; if (std::isnan(x) || x == l) return; l = x; if (id(g_ctl) && !id(g_req_ms) && id(g_wk)[2] == id(g_sh_wk)[2]) id(g_wk)[2] = id(g_sh_wk)[2] = (int) x;']}}
+  - {platform: packet_transport, id: c_wk3, provider: sauna-controller, remote_id: s_wk3, internal: true, on_value: {then: [lambda: 'static float l = NAN; if (std::isnan(x) || x == l) return; l = x; if (id(g_ctl) && !id(g_req_ms) && id(g_wk)[3] == id(g_sh_wk)[3]) id(g_wk)[3] = id(g_sh_wk)[3] = (int) x;']}}
+  - {platform: packet_transport, id: c_wk4, provider: sauna-controller, remote_id: s_wk4, internal: true, on_value: {then: [lambda: 'static float l = NAN; if (std::isnan(x) || x == l) return; l = x; if (id(g_ctl) && !id(g_req_ms) && id(g_wk)[4] == id(g_sh_wk)[4]) id(g_wk)[4] = id(g_sh_wk)[4] = (int) x;']}}
+  - {platform: packet_transport, id: c_wk5, provider: sauna-controller, remote_id: s_wk5, internal: true, on_value: {then: [lambda: 'static float l = NAN; if (std::isnan(x) || x == l) return; l = x; if (id(g_ctl) && !id(g_req_ms) && id(g_wk)[5] == id(g_sh_wk)[5]) id(g_wk)[5] = id(g_sh_wk)[5] = (int) x;']}}
+  - {platform: packet_transport, id: c_wk6, provider: sauna-controller, remote_id: s_wk6, internal: true, on_value: {then: [lambda: 'static float l = NAN; if (std::isnan(x) || x == l) return; l = x; if (id(g_ctl) && !id(g_req_ms) && id(g_wk)[6] == id(g_sh_wk)[6]) id(g_wk)[6] = id(g_sh_wk)[6] = (int) x;']}}
+  - {platform: packet_transport, id: c_test, provider: sauna-controller, remote_id: s_test, internal: true, on_value: {then: [lambda: 'if (id(g_test_req) >= 0 || (id(g_req_ms) && millis() - id(g_req_ms) < 2500)) return; id(g_test_on) = std::isnan(x) ? 0 : (int) x;', script.execute: ui_refresh]}}
+  - {platform: packet_transport, id: c_out, provider: sauna-controller, remote_id: s_out, internal: true, on_value: {then: [lambda: 'id(g_out) = x;']}}
+  - {platform: packet_transport, id: c_fault, provider: sauna-controller, remote_id: s_fault, internal: true}
+  - platform: packet_transport
+    id: c_state
+    provider: sauna-controller
+    remote_id: s_state
+    internal: true
+    on_value:
+      - lambda: |-
+          if (std::isnan(x)) return;                    // link timeout publishes NaN
+          id(g_ctl_rx) = millis();                      // the controller is online while its state keeps arriving
+          if (!id(g_ctl)) {
+            id(g_ctl) = true; ESP_LOGI("link", "controller ONLINE");
+            id(g_req_ms) = 0; id(g_online_ms) = millis();
+            id(ctl_sync).execute();                     // take over everything; no request is sent for it
+            // "hello": the controller drops the FIRST request number it sees as stale (the panel repeats its last one);
+            // spend it on an empty request so the user's next tap is not the one that gets dropped
+            if (id(g_req_seq) == 0) id(g_req_seq) = 1 + esp_random() % 1000000;
+            id(req_mask).publish_state(0); id(g_req_seq) += 1; id(req_seq).publish_state(id(g_req_seq));
+          }
+          const bool quiet = millis() - id(g_online_ms) < 4000;   // just (re)connected: no replay of old toasts
+          const int st = (int) x;                       // 0 off · 1 heating up · 2 ready · 3 paused · 4 fault
+          const int f = std::isnan(id(c_fault).state) ? 0 : (int) id(c_fault).state;
+          if (f && f != id(g_fault) && !quiet) {
+            static const char *ft[7] = {"", "Čidlo teploty nefunguje", "Přehřátí – topení vypnuto", "Teplota neroste – zkontrolujte čidlo",
+                                         "Tepelná pojistka / napájení relé", "Relé nevypnulo – volejte servis!", "Výpadek fáze nebo spirály"};
+            id(show_banner).execute(std::string("Porucha: ") + (f < 7 ? ft[f] : "?"), ${c_err});
+          }
+          id(g_fault) = f;
+          if (st == 2 && !id(g_ready) && !quiet) id(show_banner).execute(std::string("Sauna je připravena"), ${c_ok});
+          static int last_st = -1;
+          if (st != last_st) {                          // on/off only on a change (see c_target)
+            last_st = st;                               // not while the user's on/off is pending (ctl_sync follows)
+            if (!id(g_req_ms) && id(g_on) == id(g_sh_on)) { id(g_on) = (st == 1 || st == 2 || st == 3); id(g_sh_on) = id(g_on); }
+          }
+          id(g_ready) = (st == 2 || st == 3); id(g_paused) = st == 3;
+
+binary_sensor:
+  - {platform: packet_transport, id: c_heat, provider: sauna-controller, remote_id: b_heat, internal: true, on_state: {then: [lambda: 'if (id(g_ctl)) id(g_heater) = x;']}}
+  - {platform: packet_transport, id: c_door, provider: sauna-controller, remote_id: b_door, internal: true, on_state: {then: [lambda: 'if (id(g_ctl)) id(g_door_open) = x;']}}
+  - {platform: packet_transport, id: c_wkon, provider: sauna-controller, remote_id: b_wk_on, internal: true, on_state: {then: [lambda: 'if (id(g_ctl) && !id(g_req_ms) && id(g_wk_on) == id(g_sh_wk_on)) { id(g_wk_on) = x; id(g_sh_wk_on) = x; }']}}
+  - {platform: packet_transport, id: c_fuse, provider: sauna-controller, remote_id: b_fuse, internal: true}   # relay supply after the thermal fuse
+  - {platform: packet_transport, id: c_light, provider: sauna-controller, remote_id: b_light, internal: true, on_state: {then: [lambda: 'if (id(g_ctl) && !id(g_req_ms) && id(g_light) == id(g_sh_light)) { id(g_light) = x; id(g_sh_light) = x; }']}}
+  - {platform: homeassistant, id: ha_leak1, entity_id: binary_sensor.water_leak_1_kotel_water_leak, on_press: {then: [script.execute: {id: leak_alarm, msg: "Únik vody u kotle!"}]}}
+  - {platform: homeassistant, id: ha_leak3, entity_id: binary_sensor.water_leak_3_pradelna_water_leak, on_press: {then: [script.execute: {id: leak_alarm, msg: "Únik vody u pračky!"}]}}
+  - {platform: homeassistant, id: ha_leak6, entity_id: binary_sensor.water_leak_6_umyvadlo_sauna_water_leak, on_press: {then: [script.execute: {id: leak_alarm, msg: "Únik vody u umyvadla!"}]}}
+  - {platform: homeassistant, id: ha_leak_m, entity_id: binary_sensor.unik_vody, on_press: {then: [script.execute: {id: leak_alarm, msg: "Vodoměr hlásí únik vody!"}]}}
+
+script:
+  # take over the controller's real state for everything the panel shows or lets the user set
+  - id: ctl_sync
+    then:
+      - lambda: |-
+          const int st = std::isnan(id(c_state).state) ? 0 : (int) id(c_state).state;
+          id(g_on) = (st == 1 || st == 2 || st == 3); id(g_ready) = (st == 2 || st == 3); id(g_paused) = st == 3;
+          if (!std::isnan(id(c_target).state)) id(g_target) = (int) id(c_target).state;
+          if (!std::isnan(id(c_len).state)) id(g_len_min) = (int) id(c_len).state;
+          if (!std::isnan(id(c_left).state)) id(g_left_s) = id(c_left).state * 60;
+          if (id(c_light).has_state()) id(g_light) = id(c_light).state;
+          if (id(c_door).has_state()) id(g_door_open) = id(c_door).state;
+          if (id(c_heat).has_state()) id(g_heater) = id(c_heat).state;
+          id(g_temp) = id(c_temp).state;               // NaN = no cabin sensor -> "--"
+          id(g_fault) = std::isnan(id(c_fault).state) ? 0 : (int) id(c_fault).state;
+          if (!std::isnan(id(c_prog).state)) id(g_prog) = (int) id(c_prog).state;
+          { sensor::Sensor *w[7] = {id(c_wk0), id(c_wk1), id(c_wk2), id(c_wk3), id(c_wk4), id(c_wk5), id(c_wk6)};
+            for (int i = 0; i < 7; i++) if (!std::isnan(w[i]->state)) id(g_wk)[i] = (int) w[i]->state; }
+          if (id(c_wkon).has_state()) id(g_wk_on) = id(c_wkon).state;
+          id(g_sh_prog) = id(g_prog); id(g_sh_wk) = id(g_wk); id(g_sh_wk_on) = id(g_wk_on); id(g_ack) = false;
+          id(g_sh_on) = id(g_on); id(g_sh_tgt) = id(g_target); id(g_sh_len) = id(g_len_min); id(g_sh_light) = id(g_light);

@@ -1,0 +1,350 @@
+/* sauna-card – Sauna (SAWO 6 kW + ESP32 controller) for Home Assistant, 26 Dec 2026.
+ * Source: sauna-controller/ha/sauna-card.js (registered as an inline dashboard resource).
+ *   type: custom:sauna-card            -> now: status, start/stop, program, temperature, length, light
+ *   type: custom:sauna-card, mode: plan -> weekly plan: 7-day strip + editor for the chosen day
+ *     (in the 'now' card the plan opens in place via the 'Týdenní plán' row, with a 'Zpět' button)
+ *   type: custom:sauna-card, mode: service -> status list for the subview (connections, fuse, phases, panel)
+ * Same words and colours as the 7" panel at the sauna. Everything else (history, currents, service) lives
+ * in the subview, not here. */
+const E = {
+  sw: 'switch.sauna_sauna', light: 'switch.sauna_svetlo_v_saune', t: 'sensor.sauna_teplota_v_saune',
+  tgt: 'number.sauna_cilova_teplota', len: 'number.sauna_delka_saunovani', prog: 'select.sauna_program',
+  ready: 'binary_sensor.sauna_pripraveno', heat: 'binary_sensor.sauna_topeni', door: 'binary_sensor.sauna_dvere_otevrene',
+  fault: 'binary_sensor.sauna_porucha', ftxt: 'sensor.sauna_porucha_popis', ack: 'button.sauna_potvrdit_poruchu',
+  online: 'binary_sensor.sauna_stav', left: 'sensor.sauna_zbyva', pwr: 'sensor.sauna_vykon', kwh: 'sensor.sauna_energie_dnes',
+  remote: 'binary_sensor.sauna_start_z_ha_povolen', wk: 'switch.sauna_tydenni_plan',
+};
+const SV = {
+  disp: 'binary_sensor.sauna_displej_spojeni', fuse: 'binary_sensor.sauna_napajeni_rele_tepelna_pojistka', volt: 'sensor.sauna_napeti_l1',
+  i1: 'sensor.sauna_proud_l1', i2: 'sensor.sauna_proud_l2', i3: 'sensor.sauna_proud_l3', restart: 'button.sauna_restart',
+  bl: 'light.sauna_display_7_display_backlight', lux: 'sensor.sauna_display_7_room_light', prox: 'sensor.sauna_display_7_panel_proximity',
+  ptemp: 'sensor.sauna_display_7_room_temperature', phum: 'sensor.sauna_display_7_room_humidity',
+};
+const DAYS = [['po', 'Po', 'Pondělí'], ['ut', 'Út', 'Úterý'], ['st', 'St', 'Středa'], ['ct', 'Čt', 'Čtvrtek'],
+              ['pa', 'Pá', 'Pátek'], ['so', 'So', 'Sobota'], ['ne', 'Ne', 'Neděle']];
+const DE = d => ({ on: `switch.sauna_plan_${d}`, time: `time.sauna_plan_${d}_pripraveno_v`, prog: `select.sauna_plan_${d}_program` });
+const PROGS = [['Finská', 90, 120], ['Klasická', 80, 180], ['Jemná', 65, 180], ['Bio', 55, 120]];   // = panel presets
+const C = { acc: '#ff8a00', ok: '#66bb6a', warn: '#ffa726', err: '#ef5350', sec: 'var(--secondary-text-color)' };
+const HEAT_RATE = 1.1;   // °C per minute, same estimate as the panel
+
+const dur = m => m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} min`;
+const hm = d => `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+class SaunaCard extends HTMLElement {
+  setConfig(c) { this._c = { mode: 'control', ...c }; this._sig = ''; this._p = {}; if (this._sel == null) this._sel = (new Date().getDay() + 6) % 7; }
+  getCardSize() { return this._c?.mode === 'plan' ? 4 : 6; }
+  getGridOptions() { return { columns: 'full', rows: 'auto' }; }
+
+  set hass(h) {
+    this._h = h;
+    if (!this.shadowRoot) { this.attachShadow({ mode: 'open' }); this.shadowRoot.addEventListener('click', e => this._click(e)); }
+    const ids = [...Object.values(E), ...DAYS.flatMap(d => Object.values(DE(d[0]))), ...Object.values(SV)];
+    const sig = ids.map(i => h.states[i]?.state + (i === E.t ? '' : '')).join('|') + '|' + JSON.stringify(this._p) + '|' + this._sel + '|' + this._msg + '|' + this._view + '|' + !!this._ask + '|' + (h.states[SV.bl]?.attributes?.brightness ?? '')
+      + '|' + Math.floor(Date.now() / 60000);
+    if (sig === this._sig) return;
+    this._sig = sig;
+    const m = this._c.mode, body = m === 'plan' ? this._plan(false) : m === 'service' ? this._service()
+      : (this._view === 'plan' ? this._plan(true) : this._control());
+    this.shadowRoot.innerHTML = `<style>${CSS}</style><ha-card>${body}${this._ask && m !== 'plan' && m !== 'service' && this._view !== 'plan' ? this._askHtml : ''}</ha-card>`;
+  }
+  connectedCallback() { this._tick = setInterval(() => { if (this._h) this.hass = this._h; }, 30000); }
+  disconnectedCallback() { clearInterval(this._tick); }
+
+  st(e) { return this._h.states[e]; }
+  s(e) { return this._h.states[e]?.state; }
+  n(e) { const v = parseFloat(this._p[e] ?? this.s(e)); return isNaN(v) ? NaN : v; }
+  on(e) { return this.s(e) === 'on'; }
+  call(d, sv, data) { const [dom, srv] = [d, sv]; this._h.callService(dom, srv, data); }
+
+  /* ---------- now ---------- */
+  _control() {
+    const online = this.s(E.online) !== 'off' && this.st(E.sw) && this.s(E.sw) !== 'unavailable';
+    const on = this.on(E.sw), ready = this.on(E.ready), door = this.on(E.door), fault = this.on(E.fault);
+    const t = this.n(E.t), tg = this.n(E.tgt), len = this.n(E.len), left = this.n(E.left);
+    const remoteOk = this.st(E.remote) ? this.on(E.remote) : true;
+    // alert bar (one, most important first)
+    let al = '';
+    if (!online) al = this._alert(C.err, 'mdi:lan-disconnect', 'Řídicí jednotka sauny je bez spojení');
+    else if (fault) al = this._alert(C.err, 'mdi:alert-octagon', `Porucha: ${esc(this.s(E.ftxt))}`,
+      `<button class="ab" data-act="ack">Potvrdit</button>`);
+    else if (on && door) al = this._alert(C.warn, 'mdi:door-open', 'Dveře jsou otevřené – topení se pozastaví, po 10 min sauna skončí');
+    // state + when
+    let dot = 'var(--disabled-text-color, #888)', word = 'Vypnuto', eta = '';
+    if (!online) { word = 'Bez spojení'; }
+    else if (fault) { dot = C.err; word = 'Porucha'; }
+    else if (on && door) { dot = C.warn; word = 'Pozastaveno'; }
+    else if (on && ready) {
+      dot = C.ok; word = 'Připraveno';
+      if (!isNaN(left) && left > 0) eta = `Vypne se za ${dur(Math.round(left))} <span class="dim">· v ${hm(new Date(Date.now() + left * 60000))}</span>`;
+    } else if (on) {
+      dot = C.acc; word = 'Nahřívá se';
+      if (!isNaN(t) && !isNaN(tg)) { const m = Math.max(1, Math.ceil((tg - t) / HEAT_RATE));
+        eta = `Připraveno za ${dur(m)} <span class="dim">· kolem ${hm(new Date(Date.now() + m * 60000))}</span>`; }
+    }
+    const fr = isNaN(t) || isNaN(tg) ? 0 : Math.max(0, Math.min(1, (t - 20) / Math.max(1, tg - 20)));
+    const barc = !on ? 'var(--divider-color)' : door ? C.warn : ready ? C.ok : C.acc;
+    // main action
+    let mb;
+    if (!online || fault) mb = `<button class="main" disabled>${on ? 'Vypnout' : 'Zapnout'}</button>`;
+    else if (on) mb = `<button class="main stop" data-act="stop">Vypnout</button>`;
+    else if (!remoteOk) mb = `<button class="main" disabled>Zapnout</button>`;
+    else mb = `<button class="main go" data-act="start">Zapnout</button>`;
+    if (this._ask && (on || !online || fault || !remoteOk)) this._ask = false;
+    this._askHtml = this._ask ? `<div class="askw"><div class="ask"><div class="aq"><b>Zapnout saunu?</b><span>Zkontrolujte, že na kamnech ani v jejich blízkosti nic neleží a v kabině nikdo není zavřený.</span></div>
+      <div class="aa"><button class="main" data-act="ask-no">Zrušit</button><button class="main go" data-act="ask-yes">Zapnout</button></div></div></div>` : '';   // overlay: nothing in the flyout moves
+    const note = this._msg ? `<div class="note">${this._msg}</div>`
+      : (online && !on && !fault && !remoteOk ? `<div class="note"><ha-icon icon="mdi:shield-lock-outline"></ha-icon><span>Dveře byly od posledního použití panelu otevřené. Zapněte saunu na panelu u sauny.</span></div>` : '');
+    // program chips
+    const cur = this.s(E.prog);
+    const chips = PROGS.map(p => `<button class="chip ${cur === p[0] ? 'sel' : ''}" data-act="prog" data-v="${p[0]}" ${online ? '' : 'disabled'}>${p[0]}<span>${p[1]} °C</span></button>`).join('')
+      + (cur === 'Vlastní' ? `<span class="chip sel own">Vlastní</span>` : '');
+    const lenLbl = on && ready ? 'Zbývá' : (on ? 'Po nahřátí' : 'Délka');
+    const lenVal = on && ready && !isNaN(left) ? left : len;
+    const lightOn = this.on(E.light);
+    const pw = this.n(E.pwr), kwh = this.n(E.kwh);
+    const meta = [on && !isNaN(pw) ? `${(pw / 1000).toLocaleString('cs-CZ', { maximumFractionDigits: 1, minimumFractionDigits: 1 })} kW` : '',
+                  !isNaN(kwh) ? `dnes ${kwh.toLocaleString('cs-CZ', { maximumFractionDigits: 1, minimumFractionDigits: 1 })} kWh` : ''].filter(Boolean).join(' · ');
+    return `${al}
+<div class="hero">
+  <div class="hl">
+    <div class="state"><span class="dot" style="background:${dot}"></span>${word}</div>
+    <div class="temp" data-act="more" data-e="${E.t}">${isNaN(t) ? '–' : Math.round(t)}<span class="u">°C</span><span class="tg">/ ${isNaN(tg) ? '–' : tg} °C</span></div>
+    <div class="eta">${eta || '&nbsp;'}</div>
+  </div>
+  ${mb}
+</div>
+${on ? `<div class="bar"><div style="width:${Math.max(3, fr * 100)}%;background:${barc}"></div></div>` : ''}
+${note}
+<div class="sect">Program</div>
+<div class="chips">${chips}</div>
+<div class="steps">
+  ${this._step('Teplota', `${isNaN(tg) ? '–' : tg} °C`, E.tgt, 5, 40, 105, online)}
+  ${this._step(lenLbl, isNaN(lenVal) ? '–' : `${Math.floor(lenVal / 60)}:${String(Math.round(lenVal) % 60).padStart(2, '0')} h`, E.len, 15, 30, 300, online)}
+</div>
+<div class="foot">
+  <button class="light ${lightOn ? 'lon' : ''}" data-act="light" ${online ? '' : 'disabled'}><ha-icon icon="${lightOn ? 'mdi:lightbulb-on' : 'mdi:lightbulb-outline'}"></ha-icon>Světlo</button>
+  <span class="meta">${meta}</span>
+</div>
+<button class="row" data-act="view" data-v="plan"><ha-icon icon="mdi:calendar-week"></ha-icon>
+  <div class="rx"><div class="rt">Týdenní plán</div><div class="rs">${this.on(E.wk) ? (this._next() ? 'Příště ' + this._next() : 'Žádný den není zapnutý') : 'Vypnutý'}</div></div>
+  <ha-icon class="chev" icon="mdi:chevron-right"></ha-icon></button>`;
+  }
+  _alert(c, ic, txt, btn = '') {
+    return `<div class="alert" style="--c:${c}"><ha-icon icon="${ic}"></ha-icon><span>${txt}</span>${btn}</div>`;
+  }
+  _step(lbl, val, ent, step, min, max, en) {
+    return `<div class="step"><div class="sl">${lbl}</div><div class="sr">
+      <button data-act="step" data-e="${ent}" data-d="${-step}" data-min="${min}" data-max="${max}" ${en ? '' : 'disabled'}>−</button>
+      <span class="sv">${val}</span>
+      <button data-act="step" data-e="${ent}" data-d="${step}" data-min="${min}" data-max="${max}" ${en ? '' : 'disabled'}>+</button></div></div>`;
+  }
+
+  /* ---------- plan ---------- */
+  _dayInfo(i) {
+    const e = DE(DAYS[i][0]); const tm = (this._p[e.time] ?? this.s(e.time) ?? '').slice(0, 5);
+    return { e, on: this.on(e.on), time: tm.replace(/^0/, ''), raw: tm, prog: this.s(e.prog) };
+  }
+  _next() {   // "čt 18:30 · Finská" for the next planned session, or ''
+    if (!this.on(E.wk)) return '';
+    const now = new Date(), wd = (now.getDay() + 6) % 7, nowm = now.getHours() * 60 + now.getMinutes();
+    for (let k = 0; k < 8; k++) {
+      const i = (wd + k) % 7, d = this._dayInfo(i); if (!d.on || !d.raw) continue;
+      const [H, M] = d.raw.split(':').map(Number); if (k === 0 && H * 60 + M <= nowm) continue;
+      const when = k === 0 ? 'dnes' : k === 1 ? 'zítra' : DAYS[i][1].toLowerCase();
+      return `${when} ${d.time} · ${d.prog}`;
+    }
+    return '';
+  }
+  _plan(inCard) {
+    const wk = this.on(E.wk), today = (new Date().getDay() + 6) % 7, nx = this._next();
+    const sel = this._sel ?? today, d = this._dayInfo(sel);
+    let nextIdx = -1;
+    if (wk) { const now = new Date(), nowm = now.getHours() * 60 + now.getMinutes();
+      for (let k = 0; k < 8 && nextIdx < 0; k++) { const i = (today + k) % 7, x = this._dayInfo(i); if (!x.on || !x.raw) continue;
+        const [H, M] = x.raw.split(':').map(Number); if (k === 0 && H * 60 + M <= nowm) continue; nextIdx = i; } }
+    const cells = DAYS.map((dd, i) => { const x = this._dayInfo(i);
+      return `<button class="day ${x.on ? 'on' : ''} ${i === sel ? 'sel' : ''} ${i === today ? 'today' : ''} ${i === nextIdx ? 'next' : ''}" data-act="day" data-i="${i}">
+        <span class="dn">${dd[1]}</span><span class="dt">${x.on ? x.time : '–'}</span><span class="dp">${x.on ? esc(x.prog) : ''}</span></button>`; }).join('');
+    const chips = PROGS.map(p => `<button class="chip ${d.prog === p[0] ? 'sel' : ''}" data-act="dprog" data-v="${p[0]}">${p[0]}<span>${p[1]} °C</span></button>`).join('');
+    return `
+${inCard ? `<button class="back" data-act="view" data-v="control"><ha-icon icon="mdi:chevron-left"></ha-icon>Zpět na saunu</button>` : ''}
+<div class="ph">
+  <div><div class="pt">Týdenní plán</div>
+  <div class="ps">${wk ? (nx ? `Příště ${nx}` : 'Žádný den není zapnutý') : 'Vypnutý – sauna se podle plánu nezapne'}</div></div>
+  <button class="tog ${wk ? 'ton' : ''}" data-act="wk" aria-label="Týdenní plán"><span></span></button>
+</div>
+<div class="days ${wk ? '' : 'off'}">${cells}</div>
+<div class="ed">
+  <div class="er"><div class="en">${DAYS[sel][2]}</div>
+    <button class="tog ${d.on ? 'ton' : ''}" data-act="don" aria-label="${DAYS[sel][2]}"><span></span></button></div>
+  <div class="steps one ${d.on ? '' : 'dis'}">
+    <div class="step"><div class="sl">Připraveno v</div><div class="sr">
+      <button data-act="dtime" data-d="-15">−</button><span class="sv">${d.time || '–'}</span><button data-act="dtime" data-d="15">+</button></div></div>
+  </div>
+  <div class="chips ${d.on ? '' : 'dis'}">${chips}</div>
+  <div class="hint">Sauna se zapne sama tak, aby byla připravená v nastavený čas.</div>
+</div>`;
+  }
+
+  /* ---------- service (subview) ---------- */
+  _li(ic, k, sub, v, col, ent) {
+    return `<div class="li" ${ent ? `data-act="more" data-e="${ent}"` : ''}><ha-icon icon="${ic}"></ha-icon><div class="lk"><div>${k}</div>${sub ? `<div class="ls">${sub}</div>` : ''}</div>
+      <div class="lv">${v}${col ? `<span class="dot" style="background:${col}"></span>` : ''}</div></div>`;
+  }
+  _service() {
+    const S = e => this.s(e), N = e => this.n(e), f1 = v => isNaN(v) ? '–' : v.toLocaleString('cs-CZ', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    const ctl = S(E.online) === 'on', disp = S(SV.disp) === 'on', fuse = S(SV.fuse) === 'on', fault = this.on(E.fault), heat = this.on(E.heat);
+    const remote = this.st(E.remote) ? this.on(E.remote) : null, v = N(SV.volt);
+    const okc = C.ok, bad = C.err, mid = C.warn;
+    let h = `<div class="sh">Stav</div>`;
+    h += this._li(fault ? 'mdi:alert-octagon' : 'mdi:check-circle-outline', 'Porucha', fault ? esc(S(E.ftxt)) : 'žádná', fault ? `<button class="ab" style="--c:${bad}" data-act="ack">Potvrdit</button>` : 'OK', fault ? bad : okc, fault ? null : E.ftxt);
+    h += this._li('mdi:chip', 'Řídicí jednotka', 'relé, čidla, plán', ctl ? 'připojeno' : 'bez spojení', ctl ? okc : bad, E.online);
+    h += this._li('mdi:tablet', 'Panel u sauny', 'displej 7"', disp ? 'připojeno' : 'bez spojení', disp ? okc : bad, SV.disp);
+    h += this._li('mdi:fuse', 'Napájení relé', 'za tepelnou pojistkou', fuse ? 'v pořádku' : 'vypnuto', fuse ? okc : (this.on(E.sw) ? bad : mid), SV.fuse);
+    if (remote !== null) h += this._li('mdi:shield-lock-outline', 'Zapnutí z Home Assistant', remote ? 'dveře od použití panelu zavřené' : 'dveře byly otevřené – zapnout jde jen na panelu', remote ? 'povoleno' : 'zablokováno', remote ? okc : mid, E.remote);
+    h += this._li('mdi:sine-wave', 'Napětí sítě', 'L1, norma 207–253 V', isNaN(v) ? '–' : `${Math.round(v)} V`, isNaN(v) ? null : (v < 207 || v > 253 ? mid : okc), SV.volt);
+    // phases: while heating each should carry ~8,3 A (6 kW / 3 / 245 V)
+    const ph = [['L1', SV.i1], ['L2', SV.i2], ['L3', SV.i3]].map(([n, e]) => { const a = N(e); const low = heat && !(a > 2);
+      return `<div class="pc" data-act="more" data-e="${e}" style="cursor:pointer"><div class="pn">${n}</div><div class="pa">${f1(a)} A</div><div class="pb"><div style="width:${Math.max(0, Math.min(100, (a || 0) / 10 * 100))}%;background:${low ? bad : (heat ? C.acc : 'var(--disabled-text-color,#888)')}"></div></div></div>`; }).join('');
+    h += `<div class="sh">Fáze topení ${heat ? '· topí' : '· netopí'}</div><div class="ph3">${ph}</div>`;
+    h += `<div class="ls" style="font-size:12px;color:${C.sec}">Při topení má každá fáze kolem 8 A. Fáze pod 2 A po dobu 30 s = porucha „výpadek fáze“.</div>`;
+    // panel
+    const bl = this.st(SV.bl), blv = bl?.state === 'on' ? Math.round((bl.attributes?.brightness ?? 0) / 2.55) + ' %' : 'zhasnuto';
+    const lx = N(SV.lux), px = N(SV.prox), tp = N(SV.ptemp), hu = N(SV.phum);
+    h += `<div class="sh">Panel u sauny</div>`;
+    h += this._li('mdi:brightness-6', 'Podsvícení', 'podle světla v místnosti', blv, null, SV.bl);
+    h += this._li('mdi:white-balance-sunny', 'Světlo v místnosti', '', isNaN(lx) ? '–' : `${Math.round(lx)} lx`, null, SV.lux);
+    h += this._li('mdi:account-arrow-right', 'Přiblížení', 'probudí panel pod 0,5 m', isNaN(px) ? 'nikdo' : `${f1(px)} m`, null, SV.prox);
+    h += this._li('mdi:home-thermometer', 'Místnost u panelu', '', `${f1(tp)} °C · ${isNaN(hu) ? '–' : Math.round(hu)} %`, null, SV.ptemp);
+    h += `<div class="acts"><button class="btn" data-act="restart"><ha-icon icon="mdi:restart"></ha-icon>Restartovat řídicí jednotku</button></div>`;
+    return h;
+  }
+
+  /* ---------- actions ---------- */
+  _click(ev) {
+    const b = ev.target.closest('[data-act]'); if (!b || b.disabled) return;
+    const a = b.dataset.act, h = this._h;
+    if (a === 'view') { this._view = b.dataset.v; this._sig = ''; this.hass = h; this.scrollIntoView?.({ block: 'nearest' }); return; }
+    if (a === 'restart') { if (confirm('Restartovat řídicí jednotku sauny? Běžící saunování skončí.')) h.callService('button', 'press', { entity_id: SV.restart }); return; }
+    if (a === 'more') { this.dispatchEvent(new CustomEvent('hass-more-info', { bubbles: true, composed: true, detail: { entityId: b.dataset.e } })); return; }
+    if (a === 'start') {   // starting from HA (someone may not be at the sauna) needs a confirmation
+      this._ask = true; this._sig = ''; this.hass = h;
+      clearTimeout(this._askT); this._askT = setTimeout(() => { this._ask = false; this._sig = ''; this.hass = this._h; }, 15000);
+      return;
+    }
+    if (a === 'ask-no') { this._ask = false; clearTimeout(this._askT); this._sig = ''; this.hass = h; return; }
+    if (a === 'ask-yes') {
+      this._ask = false; clearTimeout(this._askT);
+      this._msg = ''; h.callService('switch', 'turn_on', { entity_id: E.sw });
+      clearTimeout(this._chk); this._chk = setTimeout(() => {   // the controller can refuse (door / fault): say so
+        if (this.s(E.sw) !== 'on') { this._msg = '<ha-icon icon="mdi:alert-circle-outline"></ha-icon><span>Sauna se nezapnula. Zapněte ji na panelu u sauny (dveře byly otevřené nebo je porucha).</span>'; this._sig = ''; this.hass = this._h;
+          setTimeout(() => { this._msg = ''; this._sig = ''; this.hass = this._h; }, 15000); } }, 6000);
+    }
+    else if (a === 'stop') h.callService('switch', 'turn_off', { entity_id: E.sw });
+    else if (a === 'light') h.callService('switch', 'toggle', { entity_id: E.light });
+    else if (a === 'ack') { if (confirm('Nejdřív zkontrolujte saunu. Potvrdit poruchu?')) h.callService('button', 'press', { entity_id: E.ack }); }
+    else if (a === 'prog') h.callService('select', 'select_option', { entity_id: E.prog, option: b.dataset.v });
+    else if (a === 'step') {
+      const e = b.dataset.e, v = Math.max(+b.dataset.min, Math.min(+b.dataset.max, this.n(e) + +b.dataset.d));
+      this._p[e] = v; this._sig = ''; this.hass = h;
+      clearTimeout(this['_t' + e]); this['_t' + e] = setTimeout(() => { h.callService('number', 'set_value', { entity_id: e, value: v }); setTimeout(() => { delete this._p[e]; this._sig = ''; this.hass = this._h; }, 1500); }, 400);
+    }
+    else if (a === 'wk') h.callService('switch', 'toggle', { entity_id: E.wk });
+    else if (a === 'day') { this._sel = +b.dataset.i; this._sig = ''; this.hass = h; }
+    else if (a === 'don') h.callService('switch', 'toggle', { entity_id: DE(DAYS[this._sel][0]).on });
+    else if (a === 'dprog') h.callService('select', 'select_option', { entity_id: DE(DAYS[this._sel][0]).prog, option: b.dataset.v });
+    else if (a === 'dtime') {
+      const e = DE(DAYS[this._sel][0]).time, cur = (this._p[e] ?? this.s(e) ?? '18:00').slice(0, 5).split(':').map(Number);
+      let m = ((cur[0] * 60 + cur[1] + +b.dataset.d) % 1440 + 1440) % 1440; m = Math.round(m / 15) * 15 % 1440;
+      const v = `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+      this._p[e] = v; this._sig = ''; this.hass = h;
+      clearTimeout(this._tt); this._tt = setTimeout(() => { h.callService('time', 'set_value', { entity_id: e, time: v + ':00' }); setTimeout(() => { delete this._p[e]; this._sig = ''; this.hass = this._h; }, 1500); }, 500);
+    }
+  }
+}
+
+const CSS = `
+:host{--acc:${C.acc};--ok:${C.ok};--err:${C.err}}
+ha-card{padding:16px;display:flex;flex-direction:column;gap:12px}
+button{font:inherit;color:inherit;border:none;cursor:pointer;-webkit-tap-highlight-color:transparent}
+button:disabled{opacity:.4;cursor:default}
+.alert{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;background:color-mix(in srgb,var(--c) 18%,transparent);border:1px solid var(--c);font-weight:600}
+.alert ha-icon{color:var(--c);--mdc-icon-size:22px;flex:none}.alert span{flex:1}
+.ab{background:var(--c);color:#fff;border-radius:10px;padding:6px 12px;font-weight:600}
+.hero{display:flex;align-items:center;gap:12px}
+.hl{flex:1;min-width:0}
+.state{display:flex;align-items:center;gap:8px;font-size:15px;font-weight:600}
+.dot{width:10px;height:10px;border-radius:50%;flex:none}
+.temp{font-size:52px;font-weight:300;line-height:1.1;font-variant-numeric:tabular-nums;cursor:pointer;white-space:nowrap}
+.temp .u{font-size:22px;color:${C.sec};vertical-align:top;margin-left:2px;position:relative;top:8px}
+.temp .tg{font-size:22px;color:${C.sec};margin-left:8px}
+.eta{font-size:15px;font-weight:600;min-height:20px}.dim{color:${C.sec};font-weight:400}
+.main{flex:none;min-width:128px;height:64px;border-radius:16px;font-size:19px;font-weight:700;background:var(--secondary-background-color)}
+.main.go{background:var(--acc);color:#fff}.main.stop{background:var(--err);color:#fff}
+.bar{height:8px;border-radius:4px;background:var(--secondary-background-color);overflow:hidden}
+.bar div{height:100%;border-radius:4px;transition:width .6s}
+.note{display:flex;gap:8px;align-items:flex-start;font-size:13px;color:${C.sec};line-height:1.35}
+.note ha-icon{--mdc-icon-size:18px;flex:none}
+.sect{font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:${C.sec};margin-bottom:-4px}
+.chips{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.chip{display:flex;flex-direction:column;align-items:center;gap:2px;padding:8px 4px;border-radius:12px;background:var(--secondary-background-color);font-weight:600;font-size:14px}
+.chip span{font-size:12px;font-weight:400;color:${C.sec}}
+.chip.sel{background:color-mix(in srgb,var(--acc) 22%,var(--card-background-color));box-shadow:inset 0 0 0 1.5px var(--acc)}
+.chip.own{grid-column:1/-1;justify-content:center}
+.steps{display:grid;grid-template-columns:1fr 1fr;gap:8px}.steps.one{grid-template-columns:1fr}
+.step{background:var(--secondary-background-color);border-radius:12px;padding:8px 10px}
+.sl{font-size:12px;color:${C.sec};text-align:center}
+.sr{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.sr button{width:40px;height:40px;border-radius:10px;font-size:22px;background:var(--card-background-color)}
+.sv{font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
+.foot{display:flex;align-items:center;gap:12px}
+.light{display:flex;align-items:center;gap:6px;padding:8px 14px;border-radius:12px;background:var(--secondary-background-color);font-weight:600}
+.light.lon{background:color-mix(in srgb,#ffca28 28%,var(--card-background-color));box-shadow:inset 0 0 0 1.5px #ffca28}
+.light ha-icon{--mdc-icon-size:20px}
+.meta{flex:1;text-align:right;font-size:13px;color:${C.sec}}
+.ph{display:flex;align-items:center;gap:12px}.ph>div{flex:1}
+.pt{font-size:16px;font-weight:600}.ps{font-size:13px;color:${C.sec}}
+.tog{width:46px;height:28px;border-radius:14px;background:var(--disabled-color,#777);position:relative;flex:none}
+.tog span{position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:left .2s}
+.tog.ton{background:var(--acc)}.tog.ton span{left:21px}
+.days{display:grid;grid-template-columns:repeat(7,1fr);gap:6px}
+.days.off .day{opacity:.45}
+.day{display:flex;flex-direction:column;align-items:center;gap:2px;padding:8px 2px;border-radius:12px;background:var(--secondary-background-color);min-width:0}
+.day .dn{font-size:13px;font-weight:600}.day .dt{font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}
+.day .dp{font-size:11px;color:${C.sec};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;min-height:14px}
+.day:not(.on) .dt{color:${C.sec};font-weight:400}
+.day.on{background:color-mix(in srgb,var(--acc) 14%,var(--card-background-color))}
+.day.today .dn{color:var(--acc)}
+.day.next{box-shadow:inset 0 0 0 1.5px var(--acc)}
+.day.sel{outline:2px solid var(--primary-text-color);outline-offset:1px}
+.ed{display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--divider-color);padding-top:12px}
+.er{display:flex;align-items:center}.en{flex:1;font-size:15px;font-weight:600}
+.dis{opacity:.45;pointer-events:none}
+.hint{font-size:12px;color:${C.sec}}
+ha-card{position:relative}
+.askw{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:center;padding:16px;border-radius:inherit;background:color-mix(in srgb,var(--card-background-color,#1c1c1c) 80%,transparent);backdrop-filter:blur(2px)}
+.ask{display:flex;flex-direction:column;gap:12px;width:100%;max-width:420px;padding:16px;border-radius:16px;background:var(--card-background-color,#1c1c1c);border:1.5px solid var(--acc);box-shadow:0 8px 24px rgba(0,0,0,.45)}
+.aq{display:flex;flex-direction:column;gap:4px;font-size:15px}.aq span{font-size:13px;color:${C.sec}}
+.aa{display:grid;grid-template-columns:1fr 1fr;gap:8px}.aa .main{min-width:0;height:52px;font-size:17px}
+.row{display:flex;align-items:center;gap:12px;width:100%;text-align:left;padding:10px 4px 2px;border-top:1px solid var(--divider-color);background:none;border-radius:0}
+.row ha-icon{--mdc-icon-size:22px;color:${C.sec};flex:none}.rx{flex:1;min-width:0}.rt{font-weight:600;font-size:14px}.rs{font-size:13px;color:${C.sec}}
+.back{display:flex;align-items:center;gap:2px;align-self:flex-start;background:none;padding:2px 8px 2px 0;font-weight:600;color:var(--acc)}
+.back ha-icon{--mdc-icon-size:22px}
+.sh{font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:${C.sec};margin-top:4px}
+.li{display:flex;align-items:center;gap:12px;padding:8px 0;border-top:1px solid var(--divider-color);cursor:pointer}
+.li:first-of-type{border-top:none}
+.li ha-icon{--mdc-icon-size:22px;color:${C.sec};flex:none}
+.lk{flex:1;min-width:0}.lk div:first-child{font-size:14px}.lk .ls{font-size:12px;color:${C.sec}}
+.lv{font-size:14px;font-weight:600;text-align:right;display:flex;align-items:center;gap:8px;font-variant-numeric:tabular-nums}
+.ph3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.pc{background:var(--secondary-background-color);border-radius:12px;padding:8px 10px}
+.pc .pn{font-size:12px;color:${C.sec}}.pc .pa{font-size:18px;font-weight:600;font-variant-numeric:tabular-nums}
+.pc .pb{height:4px;border-radius:2px;background:var(--divider-color);margin-top:6px;overflow:hidden}.pc .pb div{height:100%;border-radius:2px}
+.acts{display:flex;gap:8px;flex-wrap:wrap}
+.btn{padding:8px 14px;border-radius:12px;background:var(--secondary-background-color);font-weight:600;display:flex;align-items:center;gap:6px}
+.btn ha-icon{--mdc-icon-size:18px}
+`;
+customElements.define('sauna-card', SaunaCard);
+window.customCards = window.customCards || [];
+window.customCards.push({ type: 'sauna-card', name: 'Sauna', description: 'Sauna – ovládání (mode: plan = týdenní plán)' });

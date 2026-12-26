@@ -1,0 +1,72 @@
+# Sauna display: 7" Sunton/Guition ESP32-8048S070 (800x480 RGB, GT911 touch) on the wall outside the sauna.
+# Note: this panel has non-square pixels (~7.7 % wider than tall) - the UI avoids circles on purpose.
+# Flash over USB-A -> USB-C (the board has no USB-C CC resistors, a C-to-C cable gives no power):
+#   set ESPHOME_ESP_IDF_PREFIX=C:\esphidf   (Store-Python cache path is too long for ESP-IDF on Windows)
+#   python -m esphome run sauna-display-7.yaml --device COM5
+substitutions:
+  name: sauna-display-7
+  friendly_name: Sauna Display 7
+  pclk: 18MHz        # with shorter porches: ~40 Hz refresh (preset: 12.5 MHz / ~22 Hz -> visible flicker on this TN panel)
+  hfp: "40"         # preset 210; the panel runs in DE mode, long porches only waste refresh time
+  vfp: "8"          # preset 22
+  bl_freq: 250Hz     # smoothest dimming on this driver (user-confirmed 2026-11-22); 25 kHz could not dim at all
+  bl_max: "1.0"      # 100 % = steady DC, no PWM at all
+  # LIGHT palette for the TN panel: dark tones distort badly from below, white stays clean
+  # (user test 2026-11-22: "FF works best, the darker the background the more distorted")
+  c_bg: "0xFFFFFF"
+  c_s1: "0xC5CAD2"
+  c_s2: "0xA8AFB9"
+  c_s3: "0x8F97A3"
+  c_div: "0x9EA5B0"
+  c_t1: "0x0A0B0D"
+  c_t2: "0x33383F"
+  c_t3: "0x555C67"
+  c_t4: "0x6B7280"
+  c_off: "0x8F96A1"
+  c_acc: "0xE0661A"
+  c_acc_p: "0xC2550F"
+  c_on_acc: "0xFFFFFF"
+  c_ok: "0x14532D"
+  c_err: "0x991B1B"
+  c_info: "0x075985"
+  c_warn: "0x92400E"
+  c_ic1: "0xEA580C"
+  c_ic2: "0xB45309"
+  c_ic3: "0x15803D"
+  c_ic4: "0x0369A1"
+  # heavier / larger secondary text: thin grey type suffers most on TN
+  # dark theme (Nastavení -> Vzhled): same order as the light palette above. Pure black background + fully
+  # saturated accents: this TN panel washes colours out, so nothing is toned down
+  d_bg: "0x000000"
+  d_s1: "0x16181C"
+  d_s2: "0x24272D"
+  d_s3: "0x33373E"
+  d_div: "0x2C2F35"
+  d_t1: "0xFFFFFF"
+  d_t2: "0xC8CDD5"
+  d_t3: "0x9AA1AD"
+  d_t4: "0x6B7280"
+  d_off: "0x4B515B"
+  d_acc: "0xFF8A1F"
+  d_acc_p: "0xE07510"
+  d_on_acc: "0x000000"
+  d_ok: "0x22E06B"
+  d_err: "0xFF3B3B"
+  d_info: "0x1EA7FF"
+  d_warn: "0xFFB020"
+  d_ic1: "0xFF7A1A"
+  d_ic2: "0xFFB020"
+  d_ic3: "0x22E06B"
+  d_ic4: "0x1EA7FF"
+  w_cap: "700"
+  s_cap: "19"         # senior-friendly sizes (UI audit 2026-12-23): captions 19, body 22, emphasis 24
+  w_body: "500"
+  s_body: "22"
+  s_bodyb: "24"
+  w_tab: "600"
+  display_model: ESP32-8048S070
+  api_key: !secret api_encryption_key_display
+
+packages:
+  core: !include packages/sauna-core.yaml
+  design: !include packages/sauna-design-d.yaml

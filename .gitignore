@@ -1,0 +1,23 @@
+# ESPHome
+.esphome/
+secrets.yaml
+!secrets.yaml.example
+
+# Private working notes (build log, old versions, builder mirror) and the raw photo folder
+/notes/
+/photos/
+
+# Intermediate output of the generators (the finished sheets are in hardware/ and case/)
+src/out/
+src/model/out/
+
+# Python
+__pycache__/
+*.pyc
+
+# OS / editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/

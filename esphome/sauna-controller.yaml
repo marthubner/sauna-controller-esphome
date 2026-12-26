@@ -1,0 +1,803 @@
+# Sauna controller - LaskaKit nanoESP32-C6 on the printed carrier frame, replaces the SaunaTop
+# Claret front panel (EDS SA-P4) on the 16-pin ribbon of the EDS SA-M3 power board.
+# In use since 2026-12-25. Wiring: ../docs/wiring.md, behaviour: ../docs/how-it-works.md.
+#
+# The controller owns ALL heating decisions. The display only shows state and sends requests.
+# Works without Wi-Fi / Home Assistant / display. Heating is always OFF after a reset.
+#
+# Safety layers (independent of each other):
+#  1. thermal fuse 128 °C in the cabin sensor head cuts the relay-coil supply (~19 V rail of the SA-M3; hardware, existing)
+#  2. hardware watchdog: the relay coils only get their supply (74HC123 -> IRLZ44N -> BC327 high side) while this firmware toggles a heartbeat
+#  3. firmware: max target 105 °C, overheat 120 °C, sensor fault, no temperature rise, 6 h limit,
+#     door handling, stuck-relay and phase-loss detection from the current measurement
+#
+# Pins (nanoESP32-C6; avoided: strapping 4/5/8/9/15, USB 12/13, UART0 16/17):
+# (order chosen so the wires on perfboard A run side by side to the link pads, 2026-12-20)
+#   GPIO0  ZMPT101B out (L1 voltage)        GPIO21 1k -> J1 pin 6 -> LEFT heater relay   = L1
+#   GPIO2  CT L1 (board A left CT)          GPIO22 1k -> J1 pin 7 -> MIDDLE heater relay = L2
+#   GPIO3  CT L2 (board A middle CT)        GPIO23 1k -> J1 pin 8 -> RIGHT heater relay  = L3
+#   GPIO1  CT L3 (board A right CT)         GPIO20 1k -> J1 pin 4 -> light relay
+#   (relays left/middle/right seen from the front; each relay's heater core goes through the CT of the same name)
+#   GPIO6  door reed (closed = door closed) GPIO19 watchdog heartbeat -> 74HC123
+#   GPIO7  DS1820 (cabin, 1-Wire)           GPIO18 coil supply sense (rail after the thermal fuse)
+#   GPIO10 UART TX -> display RX            GPIO11 UART RX <- display TX
+
+substitutions:
+  name: sauna-controller
+  friendly_name: Sauna
+  max_target: "105"        # °C at the sensor
+  overheat: "120"          # °C -> latched fault
+  max_on_h: "6"            # EN 60335-2-53: max 6 h for home saunas
+  hysteresis: "2.0"        # °C below target before heating again
+  display_name: sauna-display-7   # ESPHome name of the display (provider name on the link)
+  outdoor_weather: weather.domov   # HA weather entity: its temperature is shown on the panel
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: 600
+    then:
+      - lambda: id(g_heat_req) = false; id(g_fault) = 0;
+      - script.execute: {id: ev, code: 11, arg: !lambda 'return (int) esp_reset_reason();'}
+
+esp32:
+  variant: esp32c6
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+
+api:
+  reboot_timeout: 0s        # heating must never depend on HA
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none
+  ap:
+    ssid: Sauna Controller Setup
+    password: !secret wifi_ap_password
+
+captive_portal:
+
+time:
+  - platform: homeassistant
+    id: ha_time
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Prague
+
+# ------------------------------------------------------------------ state
+globals:
+  - {id: g_prog,      type: int,   initial_value: "0", restore_value: true}   # program 0 Finská 1 Klasická 2 Jemná 3 Bio
+  - {id: g_test,      type: int,   initial_value: "0"}       # relay click test (display service page): 1..4 = GPIO20..23, 0 off
+  - {id: g_test_ms,   type: uint32_t, initial_value: "0"}
+  - {id: g_wk_tmp,    type: float, initial_value: "0"}
+  - {id: g_wk_doy,    type: int,   initial_value: "-1"}   # day of year of the last weekly start / daily reset
+  - {id: g_t_seen,    type: uint32_t, initial_value: "0"}  # millis() of the last valid cabin reading
+  - {id: g_disp_rx,   type: uint32_t, initial_value: "0"}  # millis() of the last display packet
+  - {id: g_heat_req,  type: bool,  initial_value: "false"}   # someone wants the sauna on
+  - {id: g_target,    type: int,   initial_value: "85", restore_value: true}
+  - {id: g_len_min,   type: int,   initial_value: "120", restore_value: true}
+  - {id: g_left_s,    type: float, initial_value: "0"}       # saunování left, counts once ready
+  - {id: g_on_s,      type: float, initial_value: "0"}       # total on-time incl. heat-up
+  - {id: g_ready,     type: bool,  initial_value: "false"}
+  - {id: g_demand,    type: bool,  initial_value: "false"}   # thermostat output (heater wanted)
+  - {id: g_fault,     type: int,   initial_value: "0"}       # 0 ok, see fault_text
+  - {id: g_cabin_ok,  type: bool,  initial_value: "true"}    # door not opened since the cabin was checked
+  - {id: g_rise_ref,  type: float, initial_value: "NAN"}     # temperature at the start of the rise window
+  - {id: g_rise_s,    type: float, initial_value: "0"}
+  - {id: g_door_s,    type: float, initial_value: "0"}       # how long the door has been open
+  - {id: g_heat_s_today, type: int, initial_value: "0"}
+  - {id: g_loop_ms,   type: uint32_t, initial_value: "0"}  # last control-loop run (watchdog)
+  # ---- diagnostics for the display's Diagnostika page (packed into a few link values, see d_* sensors)
+  - {id: g_outs,      type: int,   initial_value: "0"}       # commanded outputs: bit 0-2 L1-L3, bit 3 light
+  - {id: g_wd_ms,     type: uint32_t, initial_value: "0"}  # last watchdog toggle
+  - {id: g_gap_ms,    type: int,   initial_value: "0"}       # control loop: last period / max in the last minute (ms)
+  - {id: g_gap_max,   type: int,   initial_value: "0"}
+  - {id: g_stop_why,  type: int,   initial_value: "0"}       # reason of the next stop: 0 user/HA 1 time over 2 6 h limit 3 door
+  - {id: g_start_rem, type: bool,  initial_value: "false"}
+  - {id: g_evq,       type: 'std::array<int, 16>', initial_value: 'std::array<int, 16>{}'}   # event queue for the panel log
+  - {id: g_evh,       type: int,   initial_value: "0"}
+  - {id: g_evt,       type: int,   initial_value: "0"}
+  - {id: g_ev_seq,    type: int,   initial_value: "0"}
+  - {id: g_ev_val,    type: float, initial_value: "0"}
+
+# ------------------------------------------------------------------ hardware
+one_wire:
+  - platform: gpio
+    pin: GPIO7
+
+uart:
+  - id: uart_disp
+    tx_pin: GPIO10
+    rx_pin: GPIO11
+    baud_rate: 115200        # was 9600: a ~350-byte packet blocked the loop ~0.35 s every 2 s, the watchdog heartbeat paused and the 74HC123 dropped the relay coil supply (chatter, 2026-12-25)
+
+# relay inputs of the SA-M3 (NPN bases behind 4.7k: HIGH = on), each GPIO -> 1k -> ribbon row 4/6/7/8
+output:
+  - {platform: gpio, id: o_l1, pin: GPIO21}    # left relay (J1 pin 6)
+  - {platform: gpio, id: o_l2, pin: GPIO22}    # middle relay (J1 pin 7)
+  - {platform: gpio, id: o_l3, pin: GPIO23}    # right relay (J1 pin 8)
+  - {platform: gpio, id: o_light, pin: GPIO20}
+  - {platform: gpio, id: o_wdog, pin: GPIO19}
+
+binary_sensor:
+  - platform: gpio
+    id: door_closed_raw
+    internal: true
+    pin: {number: GPIO6, mode: {input: true, pullup: true}, inverted: true}   # reed closes to GND = door closed
+    filters: [delayed_on_off: 150ms]
+  - platform: template
+    id: door_open
+    name: Dveře otevřené
+    device_class: door
+    lambda: return !id(door_closed_raw).state;
+    on_press:
+      - lambda: id(g_cabin_ok) = false;
+  - platform: gpio
+    id: coil_supply
+    name: Napájení relé (tepelná pojistka)
+    device_class: power
+    entity_category: diagnostic
+    pin: {number: GPIO18, mode: {input: true}}       # ~19 V rail after the fuse via 3 x 10k / 5.6k divider (19 V -> 3.0 V)
+    filters: [delayed_on_off: 500ms]
+  - platform: template
+    id: b_heat
+    name: Topení
+    device_class: heat
+    lambda: return id(g_demand);
+  - platform: template
+    id: b_ready
+    name: Připraveno
+    lambda: return id(g_ready);
+  - platform: template
+    name: Porucha
+    device_class: problem
+    lambda: return id(g_fault) != 0;
+  - platform: status
+    name: Stav
+  - platform: template                  # HA start allowed: door not opened since the panel was last used (EN 60335-2-53 remote start)
+    name: Start z HA povolen
+    icon: mdi:shield-check
+    lambda: return id(g_cabin_ok) && !id(door_open).state;
+  - {platform: template, id: b_door, internal: true, lambda: 'return id(door_open).state;'}
+  - {platform: template, id: b_light, internal: true, lambda: 'return id(sw_light).state;'}
+  - {platform: template, id: b_wk_on, internal: true, lambda: 'return id(wk_on).state;'}
+  - {platform: template, id: b_fuse, internal: true, lambda: 'return id(coil_supply).state;'}   # rail after the thermal fuse
+  - platform: template                  # display packets seen in the last 10 s (it resends everything every 2 s)
+    id: disp_online
+    name: Displej spojení
+    device_class: connectivity
+    lambda: return id(g_disp_rx) != 0 && millis() - id(g_disp_rx) < 10000;
+
+sensor:
+  - platform: dallas_temp
+    id: t_cabin
+    name: Teplota v sauně
+    update_interval: 2s
+    filters:
+      - lambda: |-                # 85.0 = DS18x20 power-on value, but also a real sauna temperature: drop it only as a jump
+          static float last = NAN;
+          if (x == 85.0f && (std::isnan(last) || fabsf(last - 85.0f) > 5.0f)) return {};
+          last = x; return x;
+    on_value:
+      - lambda: |-                # freshness, a stable temperature repeats the same value
+          if (!std::isnan(x)) id(g_t_seen) = millis();
+  # -------- metering: ZMPT101B (L1) + 3 CTs, RMS by ct_clamp; calibrate the linear factors on site
+  - {platform: adc, id: adc_v,  pin: GPIO0, attenuation: 12db, update_interval: never, internal: true}
+  - {platform: adc, id: adc_i1, pin: GPIO2, attenuation: 12db, update_interval: never, internal: true}
+  - {platform: adc, id: adc_i2, pin: GPIO3, attenuation: 12db, update_interval: never, internal: true}
+  - {platform: adc, id: adc_i3, pin: GPIO1, attenuation: 12db, update_interval: never, internal: true}
+  - platform: template            # 50 Hz sine fit instead of RMS (2026-12-26): RMS also summed the ADC background noise (signal is only ~0.06 V RMS), which read +10..40 V in bursts every 30-60 s; ct_clamp squared WiFi glitches into +5..15 V jumps
+    id: v_l1
+    name: Napětí L1
+    update_interval: 2s
+    unit_of_measurement: V
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 0
+    lambda: |-
+      // least-squares fit x = a*sin(wt) + b*cos(wt) + c over 4 mains cycles (80 ms, short enough for the 74HC123 watchdog);
+      // noise that is not 50 Hz averages out. One sample every 50 us, each with its real timestamp (WiFi interrupt gaps
+      // do not matter); sin/cos from a 200-step table (the C6 has no FPU: libm sin per sample would block the loop).
+      static float buf[1600]; static uint16_t ph[1600]; static float SN[200];
+      if (SN[50] == 0) for (int i = 0; i < 200; i++) SN[i] = sinf(2 * M_PI * i / 200);
+      int n = 0;
+      const uint32_t t0 = micros();
+      while (n < 1600) { const uint32_t t = micros() - t0; if (t >= 80000) break; if (t < (uint32_t) n * 50) continue;
+                         ph[n] = (t % 20000) / 100; buf[n] = id(adc_v).sample(); n++; }    // phase step = 1/200 of 20 ms
+      if (n < 400) return NAN;
+      float mean = 0; for (int i = 0; i < n; i++) mean += buf[i]; mean /= n;
+      double Sss = 0, Scc = 0, Ssc = 0, Ss = 0, Sc = 0, S1 = 0, Sxs = 0, Sxc = 0, Sx = 0;
+      for (int i = 0; i < n; i++) {
+        const float x = buf[i] - mean; if (fabsf(x) > 0.2f) continue;   // ADC glitch sample (WiFi burst): skip
+        const float sn = SN[ph[i]], cs = SN[(ph[i] + 50) % 200];
+        Sss += sn * sn; Scc += cs * cs; Ssc += sn * cs; Ss += sn; Sc += cs; S1 += 1; Sxs += x * sn; Sxc += x * cs; Sx += x;
+      }
+      if (S1 < n * 3 / 4) return NAN;                     // too many glitches -> skip this reading
+      // solve [Sss Ssc Ss; Ssc Scc Sc; Ss Sc S1] [a b c]' = [Sxs Sxc Sx]' (Cramer)
+      auto det3 = [](double a1, double b1, double c1, double a2, double b2, double c2, double a3, double b3, double c3) {
+        return a1 * (b2 * c3 - c2 * b3) - b1 * (a2 * c3 - c2 * a3) + c1 * (a2 * b3 - b2 * a3); };
+      const double D = det3(Sss, Ssc, Ss, Ssc, Scc, Sc, Ss, Sc, S1);
+      if (fabs(D) < 1e-9) return NAN;
+      const double a = det3(Sxs, Ssc, Ss, Sxc, Scc, Sc, Sx, Sc, S1) / D;
+      const double b = det3(Sss, Sxs, Ss, Ssc, Sxc, Sc, Ss, Sx, S1) / D;
+      return (float) (sqrt(a * a + b * b) / M_SQRT2);     // RMS of the 50 Hz fundamental
+    filters: [skip_initial: 5, multiply: 3833.0, median: {window_size: 5, send_every: 1}]   # skip_initial: ZMPT settles ~6 s after power-up (reads ~250 V)
+    # 2026-12-26 sine fit: 3958 read 250.0 V while the 2.NP 3-phase meter showed 242.8/241.1/242.4 -> x 242.1/250.0. Before, calibrated 2026-12-21: trimmer set to ~0.06 V RMS (no clipping); 3998 from 238 V meter, then -1.0 % vs Shelly Plug PM Gen3 over 15 min (244.7 vs 242.6 V idle, +0.9..1.2 % under 1.6 kW load)
+  - platform: ct_clamp
+    id: i_l1
+    name: Proud L1
+    sensor: adc_i1
+    sample_duration: 200ms
+    update_interval: 2s
+    filters: [multiply: 9.73, sliding_window_moving_average: {window_size: 3, send_every: 1}, lambda: "return x < 0.3f ? 0.0f : x;"]    # < 0.3 A = ADC noise floor (CT sits after the relay, real idle current is 0). Calibrated 2026-12-21 against a Shelly Plug PM (all three CTs checked; L3: hair dryer 6.88 A real vs 7.07 at x10). Sauna 2026-12-25: 8.1-8.4 A per phase = heater real draw
+  - platform: ct_clamp
+    id: i_l2
+    name: Proud L2
+    sensor: adc_i2
+    sample_duration: 200ms
+    update_interval: 2s
+    filters: [multiply: 9.73, sliding_window_moving_average: {window_size: 3, send_every: 1}, lambda: "return x < 0.3f ? 0.0f : x;"]    # < 0.3 A = ADC noise floor (CT sits after the relay, real idle current is 0). Calibrated 2026-12-21 against a Shelly Plug PM (all three CTs checked; L3: hair dryer 6.88 A real vs 7.07 at x10). Sauna 2026-12-25: 8.1-8.4 A per phase = heater real draw
+  - platform: ct_clamp
+    id: i_l3
+    name: Proud L3
+    sensor: adc_i3
+    sample_duration: 200ms
+    update_interval: 2s
+    filters: [multiply: 9.73, sliding_window_moving_average: {window_size: 3, send_every: 1}, lambda: "return x < 0.3f ? 0.0f : x;"]    # < 0.3 A = ADC noise floor (CT sits after the relay, real idle current is 0). Calibrated 2026-12-21 against a Shelly Plug PM (all three CTs checked; L3: hair dryer 6.88 A real vs 7.07 at x10). Sauna 2026-12-25: 8.1-8.4 A per phase = heater real draw
+  - platform: template
+    id: p_total
+    name: Výkon
+    unit_of_measurement: W
+    device_class: power
+    state_class: measurement
+    update_interval: 2s
+    lambda: |-
+      // resistive heater: P = U·I per phase; one voltage (L1) used for all three phases
+      const float u = std::isnan(id(v_l1).state) ? 230.0f : id(v_l1).state;
+      float p = 0;
+      for (float i : {id(i_l1).state, id(i_l2).state, id(i_l3).state}) if (!std::isnan(i) && i > 0.3f) p += u * i;
+      return p;
+  - platform: total_daily_energy
+    id: e_today
+    name: Energie dnes
+    power_id: p_total
+    unit_of_measurement: kWh
+    filters: [multiply: 0.001]
+  - platform: integration
+    id: e_total
+    name: Energie celkem
+    sensor: p_total
+    time_unit: h
+    unit_of_measurement: kWh
+    state_class: total_increasing
+    restore: true
+    filters: [multiply: 0.001]
+  - {platform: template, id: v_adc_min, name: ZMPT ADC min, unit_of_measurement: V, accuracy_decimals: 3, entity_category: diagnostic, update_interval: never}
+  - {platform: template, id: v_adc_max, name: ZMPT ADC max, unit_of_measurement: V, accuracy_decimals: 3, entity_category: diagnostic, update_interval: never}
+  # ---- diagnostics for the display (Servis › Diagnostika). Integers packed into floats (exact below 2^24).
+  - platform: template
+    id: d_flags
+    internal: true
+    update_interval: 2s
+    lambda: |-
+      int f = id(g_outs) & 15;                                   // 0-3 relays L1 L2 L3 light (commanded)
+      if (millis() - id(g_wd_ms) < 1000) f |= 1 << 4;            // watchdog heartbeat running
+      if (id(coil_supply).state) f |= 1 << 5;                    // rail after the thermal fuse
+      if (id(door_closed_raw).state) f |= 1 << 6;                // reed: door closed
+      if (id(g_heat_req)) f |= 1 << 7;
+      if (id(g_demand)) f |= 1 << 8;
+      if (id(g_ready)) f |= 1 << 9;
+      if (id(g_cabin_ok)) f |= 1 << 10;
+      if (api::global_api_server != nullptr && api::global_api_server->is_connected()) f |= 1 << 11;
+      if (id(ha_time).now().is_valid()) f |= 1 << 12;
+      if (id(sntp_time).now().is_valid()) f |= 1 << 13;
+      if (id(disp_online).state) f |= 1 << 14;
+      if (id(g_door_s) > 10) f |= 1 << 15;                       // paused by the open door
+      f |= (id(g_test) & 7) << 16;
+      return f;
+  - {platform: template, id: d_adc, internal: true, update_interval: 5s, lambda: 'auto c = [](float v) { return std::isnan(v) ? 0 : std::max(0, std::min(4095, (int) lroundf(v * 1000))); }; return c(id(v_adc_min).state) * 4096 + c(id(v_adc_max).state);'}   # mV min / max
+  - {platform: template, id: d_tage, internal: true, update_interval: 2s, lambda: 'const int a = id(g_t_seen) ? std::min<int>(4095, (millis() - id(g_t_seen)) / 1000) : 4095; return a * 4096 + std::min(4095, (int) id(g_door_s));'}
+  - {platform: template, id: d_rise, internal: true, update_interval: 2s, lambda: 'if (std::isnan(id(g_rise_ref)) || std::isnan(id(t_cabin).state)) return -1; const int r = std::max(0, std::min(4095, (int) lroundf((id(t_cabin).state - id(g_rise_ref)) * 10) + 1000)); return r * 4096 + std::min(4095, (int) id(g_rise_s));'}
+  - {platform: template, id: d_on, internal: true, update_interval: 2s, lambda: 'return id(g_on_s);'}
+  - {platform: template, id: d_up, internal: true, update_interval: 2s, lambda: 'return millis() / 1000;'}
+  - {platform: template, id: d_sys, internal: true, update_interval: 5s, lambda: 'const int r = std::max(-127, std::min(0, (int) wifi::global_wifi_component->wifi_rssi())); return (r + 128) * 65536 + std::min<uint32_t>(65535, esp_get_free_heap_size() / 1024);'}
+  - {platform: template, id: d_loop, internal: true, update_interval: 2s, lambda: 'return std::min(4095, id(g_gap_ms)) * 4096 + std::min(4095, id(g_gap_max));'}
+  - platform: template
+    id: d_ip
+    internal: true
+    update_interval: 10s
+    lambda: |-
+      for (auto &ip : wifi::global_wifi_component->get_ip_addresses()) {
+        char a[48] = ""; ip.str_to(a); int o[4];
+        if (sscanf(a, "%d.%d.%d.%d", &o[0], &o[1], &o[2], &o[3]) == 4 && o[0]) return o[2] * 256 + o[3];
+      }
+      return 0;
+  - platform: template
+    id: d_build                  # build time: month*1e6 + day*1e4 + hour*100 + minute
+    internal: true
+    update_interval: 30s
+    lambda: |-
+      static const char *M = "JanFebMarAprMayJunJulAugSepOctNovDec";
+      const char *d = __DATE__, *t = __TIME__;
+      const int mon = (strstr(M, std::string(d, 3).c_str()) - M) / 3 + 1;
+      return mon * 1000000 + atoi(d + 4) * 10000 + atoi(t) * 100 + atoi(t + 3);
+  - {platform: template, id: d_rst, internal: true, update_interval: 30s, lambda: 'return (int) esp_reset_reason();'}
+  - platform: template
+    id: d_ev                     # one queued event per 3 s (the link sends every 2 s): seq << 16 | code << 8 | arg
+    internal: true
+    update_interval: 3s
+    lambda: |-
+      if (id(g_evh) != id(g_evt)) {
+        const int e = id(g_evq)[id(g_evt)]; id(g_evt) = (id(g_evt) + 1) % 16;
+        id(g_ev_seq) = (id(g_ev_seq) + 1) & 255;
+        id(g_ev_val) = id(g_ev_seq) * 65536 + (e & 65535);
+      }
+      return id(g_ev_val);
+  - platform: template
+    id: s_left
+    name: Zbývá
+    unit_of_measurement: min
+    update_interval: 2s
+    lambda: 'return id(g_heat_req) ? (int) ((id(g_left_s) + 59) / 60) : 0;'
+
+
+  # ---- values published to the display over the link
+  - {platform: template, id: s_target, internal: true, update_interval: 2s, lambda: 'return id(g_target);'}
+  - {platform: template, id: s_len, internal: true, update_interval: 2s, lambda: 'return id(g_len_min);'}
+  - {platform: template, id: s_fault, internal: true, update_interval: 2s, lambda: 'return id(g_fault);'}
+  - {platform: homeassistant, id: s_out, entity_id: "${outdoor_weather}", attribute: temperature, internal: true}   # outdoor, for the panel
+  - {platform: template, id: s_prog, internal: true, update_interval: 2s, lambda: 'return id(g_prog);'}
+  - {platform: template, id: s_test, internal: true, update_interval: 1s, lambda: 'return id(g_test);'}
+  - {platform: template, id: s_wk0, internal: true, update_interval: 2s, lambda: 'return id(wk_pack).execute(0), id(g_wk_tmp);'}
+  - {platform: template, id: s_wk1, internal: true, update_interval: 2s, lambda: 'return id(wk_pack).execute(1), id(g_wk_tmp);'}
+  - {platform: template, id: s_wk2, internal: true, update_interval: 2s, lambda: 'return id(wk_pack).execute(2), id(g_wk_tmp);'}
+  - {platform: template, id: s_wk3, internal: true, update_interval: 2s, lambda: 'return id(wk_pack).execute(3), id(g_wk_tmp);'}
+  - {platform: template, id: s_wk4, internal: true, update_interval: 2s, lambda: 'return id(wk_pack).execute(4), id(g_wk_tmp);'}
+  - {platform: template, id: s_wk5, internal: true, update_interval: 2s, lambda: 'return id(wk_pack).execute(5), id(g_wk_tmp);'}
+  - {platform: template, id: s_wk6, internal: true, update_interval: 2s, lambda: 'return id(wk_pack).execute(6), id(g_wk_tmp);'}
+  - {platform: template, id: s_on_min, internal: true, update_interval: 10s, lambda: 'return id(g_heat_s_today) / 60;'}
+  - platform: template
+    id: s_state                    # 0 off · 1 heating up · 2 ready · 3 paused (door) · 4 fault
+    internal: true
+    update_interval: 1s
+    lambda: |-
+      if (id(g_fault)) return 4;
+      if (!id(g_heat_req)) return 0;
+      if (id(g_door_s) > 10) return 3;
+      return id(g_ready) ? 2 : 1;
+  # ---- requests from the display (seq increments on every command)
+  - {platform: packet_transport, id: r_on, provider: "${display_name}", remote_id: req_on, internal: true}
+  - {platform: packet_transport, id: r_src, provider: "${display_name}", remote_id: req_src, internal: true}
+  - {platform: packet_transport, id: r_target, provider: "${display_name}", remote_id: req_target, internal: true}
+  - {platform: packet_transport, id: r_len, provider: "${display_name}", remote_id: req_len, internal: true}
+  - {platform: packet_transport, id: r_light, provider: "${display_name}", remote_id: req_light, internal: true}
+  - {platform: packet_transport, id: r_prog, provider: "${display_name}", remote_id: req_prog, internal: true}
+  - {platform: packet_transport, id: r_wk, provider: "${display_name}", remote_id: req_wk, internal: true}
+  - {platform: packet_transport, id: r_test, provider: "${display_name}", remote_id: req_test, internal: true}
+  - {platform: packet_transport, id: r_mask, provider: "${display_name}", remote_id: req_mask, internal: true}
+  - platform: packet_transport
+    id: r_seq
+    provider: ${display_name}
+    remote_id: req_seq
+    internal: true
+    on_value:
+      - lambda: |-
+          id(g_disp_rx) = millis();                  // every display packet carries req_seq (link status)
+          static float last = NAN;
+          if (std::isnan(x) || x == last) return;
+          const bool first = std::isnan(last); last = x;
+          if (first) return;                         // the panel repeats its last request: stale after our boot
+          // apply only what the user changed at the panel (mask bit 0 on, 1 target, 2 length, 3 light); the other
+          // fields carry the panel's possibly stale view and must not undo what HA did meanwhile
+          const int m = std::isnan(id(r_mask).state) ? 15 : (int) id(r_mask).state;
+          const float on = id(r_on).state, tgt = id(r_target).state, len = id(r_len).state, light = id(r_light).state;
+          if ((m & 2) && !std::isnan(tgt)) {
+            const int v = std::max(40, std::min(${max_target}, (int) tgt));
+            if (v != id(g_target)) { id(g_target) = v; id(g_ready) = false; }
+          }
+          if ((m & 4) && !std::isnan(len)) id(set_len).execute(std::max(15, std::min(300, (int) len)));
+          if ((m & 8) && !std::isnan(light)) { if (light > 0.5f) id(sw_light).turn_on(); else id(sw_light).turn_off(); }
+          // bit 4 program, bit 5 one weekly-plan day (day 7 = plan on/off), bit 6 acknowledge a fault
+          if ((m & 16) && !std::isnan(id(r_prog).state)) id(apply_prog).execute((int) id(r_prog).state);
+          if ((m & 32) && !std::isnan(id(r_wk).state)) id(wk_set).execute((int) id(r_wk).state);
+          if (m & 64) id(ack_fault).execute(false);
+          // bit 7: relay click test from the display's service page - only while off and without a fault, 5 s, one relay
+          if ((m & 128) && !std::isnan(id(r_test).state)) {
+            const int r = (int) id(r_test).state;
+            if (r == 0 || (!id(g_heat_req) && id(g_fault) == 0 && r >= 1 && r <= 4)) { id(g_test) = r; id(g_test_ms) = millis(); }
+          }
+          // bit 8: the user planned a start at the panel - someone was at the sauna (unblocks HA starts, see start_local)
+          if ((m & 256) && !id(door_open).state) id(g_cabin_ok) = true;
+          if ((m & 1) && !std::isnan(on)) {
+            if (on > 0.5f && !id(g_heat_req)) id(start_local).execute(id(r_src).state > 0.5f ? 1 : 0);   // src 1 = the panel's one-time plan
+            if (on < 0.5f && id(g_heat_req)) id(stop_all).execute();
+          }
+
+text_sensor:
+  - platform: template
+    id: fault_text
+    name: Porucha – popis
+    update_interval: 2s
+    lambda: |-
+      switch (id(g_fault)) {
+        case 0: return {"OK"};
+        case 1: return {"Čidlo teploty nefunguje"};
+        case 2: return {"Přehřátí (≥ ${overheat} °C)"};
+        case 3: return {"Teplota neroste – zkontrolujte čidlo"};
+        case 4: return {"Tepelná pojistka / napájení relé"};
+        case 5: return {"Relé nevypnulo – proud bez povelu!"};
+        case 6: return {"Výpadek fáze nebo topné spirály"};
+        default: return {"Neznámá porucha"};
+      }
+
+# ------------------------------------------------------------------ controls (HA + display)
+number:
+  - platform: template
+    id: n_target
+    name: Cílová teplota
+    update_interval: 2s                 # follows changes made on the display
+    min_value: 40
+    max_value: ${max_target}
+    step: 5
+    unit_of_measurement: °C
+    lambda: return id(g_target);
+    set_action:
+      - lambda: id(g_target) = (int) x; id(g_ready) = false; id(n_target).publish_state(x);
+  - platform: template
+    id: n_len
+    name: Délka saunování
+    update_interval: 2s
+    min_value: 30
+    max_value: 300
+    step: 15
+    unit_of_measurement: min
+    lambda: return id(g_len_min);
+    set_action:
+      - script.execute: {id: set_len, v: !lambda return (int) x;}
+
+switch:
+  - platform: template
+    id: sw_sauna
+    name: Sauna
+    icon: mdi:fire
+    lambda: return id(g_heat_req);
+    turn_on_action:
+      - script.execute: {id: start_local, src: 2}
+    turn_off_action:
+      - script.execute: stop_all
+  - platform: output
+    id: sw_light
+    name: Světlo v sauně
+    output: o_light
+    restore_mode: ALWAYS_OFF
+
+  - platform: template                # weekly plan; each day: on/off + ready time + program (also editable on the panel)
+    id: wk_on
+    name: Týdenní plán
+    icon: mdi:calendar-week
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - {platform: template, id: wk_en0, name: "Plán Po", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en1, name: "Plán Út", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en2, name: "Plán St", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en3, name: "Plán Čt", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en4, name: "Plán Pá", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en5, name: "Plán So", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+  - {platform: template, id: wk_en6, name: "Plán Ne", icon: mdi:calendar-clock, entity_category: config, optimistic: true, restore_mode: RESTORE_DEFAULT_OFF}
+
+select:
+  - platform: template
+    id: prog_sel
+    name: Program
+    icon: mdi:playlist-check
+    options: [Finská, Klasická, Jemná, Bio, Vlastní]   # Vlastní = target or length changed by hand (picking it does nothing)
+    update_interval: 2s
+    lambda: |-
+      static const int PT[4] = {90, 80, 65, 55}, PL[4] = {120, 180, 180, 120};
+      const int p = std::max(0, std::min(3, id(g_prog)));
+      if (id(g_target) != PT[p] || id(g_len_min) != PL[p]) return std::string("Vlastní");
+      return std::string(id(prog_sel).option_at(p));
+    set_action:
+      - script.execute: {id: apply_prog, p: !lambda 'return (int) id(prog_sel).index_of(x).value_or(0);'}
+  - {platform: template, id: wk_p0, name: "Plán Po – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p1, name: "Plán Út – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p2, name: "Plán St – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p3, name: "Plán Čt – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p4, name: "Plán Pá – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p5, name: "Plán So – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+  - {platform: template, id: wk_p6, name: "Plán Ne – program", entity_category: config, options: [Finská, Klasická, Jemná, Bio], optimistic: true, restore_value: true, initial_option: Finská}
+
+datetime:
+  - {platform: template, id: wk_t0, type: time, name: "Plán Po – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t1, type: time, name: "Plán Út – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t2, type: time, name: "Plán St – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t3, type: time, name: "Plán Čt – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t4, type: time, name: "Plán Pá – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t5, type: time, name: "Plán So – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+  - {platform: template, id: wk_t6, type: time, name: "Plán Ne – připraveno v", entity_category: config, optimistic: true, restore_value: true, initial_value: "18:30:00"}
+
+button:
+  - platform: template
+    name: Kabina zkontrolována
+    icon: mdi:shield-check
+    on_press:
+      - lambda: if (!id(door_open).state) id(g_cabin_ok) = true;
+  - platform: template
+    name: Potvrdit poruchu
+    entity_category: config
+    on_press:
+      - script.execute: {id: ack_fault, all: true}
+  - platform: restart
+    name: Restart
+    entity_category: diagnostic
+
+script:
+  # src: 0 button on the panel, 1 plan made on the panel (one-time or weekly), 2 Home Assistant.
+  # Only a start from HA needs the door untouched since the panel was last used (start or plan) - EN 60335-2-53
+  # remote start; plans made on the panel count as the check (decision 2026-12-24: no cabin-check question).
+  - id: start_local
+    parameters: {src: int}
+    then:
+      - lambda: |-
+          if (id(g_fault) == 1 && !std::isnan(id(t_cabin).state) && millis() - id(g_t_seen) < 10000) id(g_fault) = 0;   // sensor works again
+          if (id(g_fault) != 0) { ESP_LOGW("sauna", "start refused: fault %d", id(g_fault)); id(ev).execute(3, 0); return; }
+          if (src == 2 && (!id(g_cabin_ok) || id(door_open).state)) {
+            ESP_LOGW("sauna", "HA start refused: the door was opened since the panel was last used");
+            id(ev).execute(3, 1);
+            return;
+          }
+          id(g_start_rem) = src > 0;
+          if (src == 0) id(g_cabin_ok) = true;      // someone is at the sauna and starts it
+          id(g_heat_req) = true; id(g_ready) = false;
+          id(g_on_s) = 0; id(g_left_s) = id(g_len_min) * 60;
+          id(g_rise_ref) = NAN; id(g_rise_s) = 0;
+          // the light is NOT switched on with the sauna any more (2026-12-25): everyone switches it themselves
+
+  # session length; during a session the remaining time moves by the same amount (min 15 min, 6 h limit kept)
+  - id: set_len
+    parameters: {v: int}
+    then:
+      - lambda: |-
+          if (id(g_heat_req)) {
+            const float left = id(g_left_s) + (v - id(g_len_min)) * 60.0f;
+            id(g_left_s) = std::max(15.0f * 60, std::min(left, ${max_on_h} * 3600.0f - id(g_on_s)));
+          }
+          id(g_len_min) = v;
+          id(n_len).publish_state(v);
+
+  # acknowledge a fault, only when its cause is gone. all = from HA; the panel cannot clear overheat (2) and
+  # stuck relay (5): those need a look at the sauna and HA
+  - id: ack_fault
+    parameters: {all: bool}
+    then:
+      - lambda: |-
+          const int f = id(g_fault);
+          const float t = id(t_cabin).state;
+          if (!all && (f == 2 || f == 5)) { ESP_LOGW("sauna", "fault %d can only be acknowledged in HA", f); return; }
+          if (f == 1 && (std::isnan(t) || millis() - id(g_t_seen) > 10000)) return;
+          if (f == 2 && (std::isnan(t) || t >= ${overheat} - 10)) return;
+          if (f == 4 && !id(coil_supply).state) return;
+          id(g_fault) = 0;
+
+  # program = target + length + name
+  - id: apply_prog
+    parameters: {p: int}
+    then:
+      - lambda: |-
+          static const int PT[4] = {90, 80, 65, 55}, PL[4] = {120, 180, 180, 120};
+          if (p < 0 || p > 3) return;
+          id(g_prog) = p;
+          if (id(g_target) != PT[p]) { id(g_target) = PT[p]; id(g_ready) = false; id(n_target).publish_state(PT[p]); }
+      - script.execute: {id: set_len, v: !lambda 'static const int PL[4] = {120, 180, 180, 120}; return PL[p];'}
+
+  # weekly plan day -> packed float for the display: bit 16 on, bits 12-13 program, bits 0-11 minute of day
+  - id: wk_pack
+    parameters: {d: int}
+    then:
+      - lambda: |-
+          switch_::Switch *en[7] = {id(wk_en0), id(wk_en1), id(wk_en2), id(wk_en3), id(wk_en4), id(wk_en5), id(wk_en6)};
+          datetime::TimeEntity *tm[7] = {id(wk_t0), id(wk_t1), id(wk_t2), id(wk_t3), id(wk_t4), id(wk_t5), id(wk_t6)};
+          select::Select *pg[7] = {id(wk_p0), id(wk_p1), id(wk_p2), id(wk_p3), id(wk_p4), id(wk_p5), id(wk_p6)};
+          const int p = pg[d]->active_index().value_or(0);
+          id(g_wk_tmp) = (en[d]->state ? 65536 : 0) + p * 4096 + tm[d]->hour * 60 + tm[d]->minute;
+
+  # set one weekly-plan day from the display (same packing + day in bits 17-19; day 7 = whole plan on/off)
+  - id: wk_set
+    parameters: {v: int}
+    then:
+      - lambda: |-
+          const int d = (v >> 17) & 7, on = (v >> 16) & 1, p = (v >> 12) & 3, mi = v & 4095;
+          if (d == 7) { if (on) id(wk_on).turn_on(); else id(wk_on).turn_off(); return; }
+          switch_::Switch *en[7] = {id(wk_en0), id(wk_en1), id(wk_en2), id(wk_en3), id(wk_en4), id(wk_en5), id(wk_en6)};
+          datetime::TimeEntity *tm[7] = {id(wk_t0), id(wk_t1), id(wk_t2), id(wk_t3), id(wk_t4), id(wk_t5), id(wk_t6)};
+          select::Select *pg[7] = {id(wk_p0), id(wk_p1), id(wk_p2), id(wk_p3), id(wk_p4), id(wk_p5), id(wk_p6)};
+          if (on) en[d]->turn_on(); else en[d]->turn_off();
+          if (mi < 1440) tm[d]->make_call().set_time(mi / 60, mi % 60, 0).perform();
+          pg[d]->make_call().set_index(p).perform();
+
+  # event for the panel's diagnostic log (code: 1 start 2 stop 3 start refused 4 fault 5 fault cleared 6 thermostat
+  # 7 ready 8 door 9 cabin checked 10 relay test 11 boot 12 weekly start 13 display link)
+  - id: ev
+    mode: queued
+    parameters: {code: int, arg: int}
+    then:
+      - lambda: |-
+          const int n = (id(g_evh) + 1) % 16;
+          if (n == id(g_evt)) id(g_evt) = (id(g_evt) + 1) % 16;   // full: drop the oldest
+          id(g_evq)[id(g_evh)] = ((code & 255) << 8) | (arg & 255); id(g_evh) = n;
+
+  - id: stop_all
+    then:
+      - lambda: id(g_heat_req) = false; id(g_ready) = false; id(g_demand) = false;
+      - output.turn_off: o_l1
+      - output.turn_off: o_l2
+      - output.turn_off: o_l3
+
+  - id: fault
+    parameters: {code: int}
+    then:
+      - lambda: |-
+          if (id(g_fault) == 0) ESP_LOGE("sauna", "FAULT %d", code);
+          id(g_fault) = code;
+      - script.execute: stop_all
+
+packet_transport:
+  - platform: uart
+    uart_id: uart_disp
+    update_interval: 2s
+    ping_pong_enable: false               # anti-replay handshake off: it kept rejecting the data on this wired link (2026-12-23)
+    encryption: !secret link_encryption_key
+    sensors: [t_cabin, s_target, s_len, s_left, s_state, s_fault, p_total, e_today, s_on_min, s_out, s_prog, s_wk0, s_wk1, s_wk2, s_wk3, s_wk4, s_wk5, s_wk6, s_test,
+              v_l1, i_l1, i_l2, i_l3, e_total, d_flags, d_adc, d_tage, d_rise, d_on, d_up, d_sys, d_loop, d_ip, d_build, d_rst, d_ev]   # d_*: Diagnostika page
+    binary_sensors: [b_heat, b_ready, b_door, b_light, b_fuse, b_wk_on]
+    providers:
+      - name: ${display_name}
+        encryption: !secret link_encryption_key
+
+interval:
+  # ---- ZMPT diagnostic: raw ADC min/max over 2 mains cycles (clipping / noise check), every 5 s
+  - interval: 5s
+    then:
+      - lambda: |-
+          float mn = 10.0f, mx = -10.0f; int n = 0;
+          const uint32_t t0 = millis();
+          while (millis() - t0 < 40) { const float v = id(adc_v).sample(); mn = std::min(mn, v); mx = std::max(mx, v); n++; }
+          id(v_adc_min).publish_state(mn); id(v_adc_max).publish_state(mx);
+          ESP_LOGI("zmpt", "ADC min %.3f max %.3f (%d samples)", mn, mx, n);
+
+  # ---- watchdog heartbeat: only toggles while the control loop below is alive and there is no
+  #      overheat/sensor fault. 74HC123 (~0.5 s) keeps the coil supply switched on only while it is fed.
+  - interval: 100ms
+    then:
+      - lambda: |-
+          static bool hb = false;
+          const bool alive = (millis() - id(g_loop_ms)) < 3000;
+          const bool hard = id(g_fault) == 1 || id(g_fault) == 2 || id(g_fault) == 5;
+          if (alive && !hard) { hb = !hb; if (hb) id(o_wdog).turn_on(); else id(o_wdog).turn_off(); id(g_wd_ms) = millis(); }
+          else id(o_wdog).turn_off();
+
+  # ---- weekly plan (set on the panel): start so the sauna is ready at the planned time;
+  #      also resets today's counters at midnight
+  - interval: 20s
+    then:
+      - lambda: |-
+          auto now = id(ha_time).now().is_valid() ? id(ha_time).now() : id(sntp_time).now();
+          if (!now.is_valid()) return;
+          static int reset_doy = -1;
+          if (reset_doy != now.day_of_year) { if (reset_doy != -1) id(g_heat_s_today) = 0; reset_doy = now.day_of_year; }
+          if (!id(wk_on).state || id(g_heat_req) || id(g_wk_doy) == now.day_of_year) return;
+          const int d = (now.day_of_week + 5) % 7;               // ESPTime: 1 = Sunday -> Mon = 0
+          id(wk_pack).execute(d);
+          const int v = (int) id(g_wk_tmp);
+          if (!(v & 65536)) return;
+          const int ready = v & 4095, p = (v >> 12) & 3, nowm = now.hour * 60 + now.minute;
+          static const int PT[4] = {90, 80, 65, 55}, PL[4] = {120, 180, 180, 120};
+          const float t = std::isnan(id(t_cabin).state) ? 22.0f : std::min(id(t_cabin).state, 40.0f);
+          const int heat = std::max(10, (int) ceilf((PT[p] - t) / 1.1f) + 5);
+          if (nowm < ready - heat || nowm >= ready) return;
+          id(g_wk_doy) = now.day_of_year;
+          ESP_LOGI("sauna", "weekly plan: day %d program %d ready at %02d:%02d", d, p, ready / 60, ready % 60);
+          id(ev).execute(12, d);
+          id(apply_prog).execute(p);
+          id(start_local).execute(1);
+
+  # ---- control loop (1 s)
+  - interval: 1s
+    then:
+      - lambda: |-
+          { static uint32_t prev = 0, win = 0; const uint32_t nw = millis();       // loop period (diagnostics)
+            if (prev) { id(g_gap_ms) = nw - prev; id(g_gap_max) = std::max(id(g_gap_max), id(g_gap_ms)); }
+            if (nw - win > 60000) { win = nw; id(g_gap_max) = id(g_gap_ms); }
+            prev = nw; }
+          id(g_loop_ms) = millis();
+          // light: off by itself after 15 min with the sauna off (after a session, or left on while the sauna is off)
+          { static int lt = 0;
+            if (id(sw_light).state && !id(g_heat_req) && !id(g_test)) { if (++lt >= 15 * 60) { id(sw_light).turn_off(); lt = 0; } } else lt = 0; }
+          const float t = id(t_cabin).state;
+          const bool on = id(g_heat_req);
+          const float i1 = id(i_l1).state, i2 = id(i_l2).state, i3 = id(i_l3).state;
+          const bool any_current = (i1 > 1.0f) || (i2 > 1.0f) || (i3 > 1.0f);
+
+          // sensor: missing / stale
+          if (std::isnan(t) || millis() - id(g_t_seen) > 30000) { if (on) id(fault).execute(1); }
+          else if (t >= ${overheat}) id(fault).execute(2);
+
+          // stuck relay: current while nothing is commanded for 15 s (the CT reading lags up to ~6 s: 2 s update + 3-sample average)
+          static int stuck = 0;
+          if (!id(g_demand) && !id(g_test) && any_current) { if (++stuck >= 15) id(fault).execute(5); } else stuck = 0;
+
+          if (!on || id(g_fault) != 0) { id(g_demand) = false; }
+          else {
+            id(g_on_s) += 1; id(g_heat_s_today) += 1;
+            if (id(g_ready)) id(g_left_s) -= 1;
+            if (id(g_left_s) <= 0 || id(g_on_s) >= ${max_on_h} * 3600) { id(g_stop_why) = id(g_left_s) <= 0 ? 1 : 2; id(stop_all).execute(); return; }
+
+            // door open while heating: pause after 10 s, switch off after 10 min
+            if (id(door_open).state) id(g_door_s) += 1; else id(g_door_s) = 0;
+            const bool paused = id(g_door_s) > 10;
+            if (id(g_door_s) > 600) { id(g_stop_why) = 3; id(stop_all).execute(); return; }
+
+            // thermostat with hysteresis
+            if (t >= id(g_target)) id(g_demand) = false;
+            else if (t <= id(g_target) - ${hysteresis}) id(g_demand) = true;
+            if (paused) id(g_demand) = false;
+            if (!id(g_ready) && t >= id(g_target) - 1.5f) id(g_ready) = true;
+
+            // coil supply (thermal fuse) must be present when heating is wanted
+            if (id(g_demand) && !id(coil_supply).state) id(fault).execute(4);
+
+            // temperature must rise: +5 °C within 20 min while heating below target - 10
+            if (id(g_demand) && t < id(g_target) - 10) {
+              if (std::isnan(id(g_rise_ref))) { id(g_rise_ref) = t; id(g_rise_s) = 0; }
+              id(g_rise_s) += 1;
+              if (t >= id(g_rise_ref) + 5) { id(g_rise_ref) = t; id(g_rise_s) = 0; }
+              else if (id(g_rise_s) > 1200) id(fault).execute(3);
+            } else { id(g_rise_ref) = NAN; id(g_rise_s) = 0; }
+
+            // phase / element check: heating for 30 s but one phase draws < 2 A
+            static int weak = 0;
+            if (id(g_demand) && (i1 < 2.0f || i2 < 2.0f || i3 < 2.0f)) { if (++weak > 30) id(fault).execute(6); } else weak = 0;
+          }
+          // drive the three phases (staggered by one loop each to soften inrush)
+          static int phase = 0;
+          bool d = id(g_demand) && id(g_fault) == 0;
+          if (d) { if (phase < 3) phase++; } else phase = 0;
+          // relay click test (display service page): one relay for 5 s, never while heating or with a fault
+          static int was_test = 0;
+          if (id(g_test) && (id(g_heat_req) || id(g_fault) || millis() - id(g_test_ms) > 5000)) id(g_test) = 0;
+          // decide every output first, then write each pin exactly once per loop: writing off and then on again
+          // in the same loop made the tested heater relay chatter once per second (2026-12-25 click test)
+          bool w[4] = {false, d && phase >= 1, d && phase >= 2, d && phase >= 3};   // light, L1, L2, L3
+          if (id(g_test)) { for (int i = 0; i < 4; i++) w[i] = (i == id(g_test) - 1); }
+          else w[0] = id(sw_light).state;
+          output::BinaryOutput *o[4] = {id(o_light), id(o_l1), id(o_l2), id(o_l3)};   // GPIO20, 21, 22, 23
+          for (int i = 1; i < 4; i++) { if (w[i]) o[i]->turn_on(); else o[i]->turn_off(); }
+          if (id(g_test) || was_test) { if (w[0]) o[0]->turn_on(); else o[0]->turn_off(); }   // light: switch owns it otherwise
+          was_test = id(g_test);
+          { int ob = (d && phase >= 1 ? 1 : 0) | (d && phase >= 2 ? 2 : 0) | (d && phase >= 3 ? 4 : 0) | (id(sw_light).state ? 8 : 0);
+            if (id(g_test)) { static const int B[4] = {8, 1, 2, 4}; ob = B[(id(g_test) - 1) & 3]; }
+            id(g_outs) = ob; }
+          // events for the panel's diagnostic log: state changes since the last loop
+          { static bool init = false, req, dem, rdy, door, cab, disp; static int flt, tst;
+            const bool d_ = id(door_open).state, ds = id(disp_online).state;
+            if (!init) { init = true; req = id(g_heat_req); dem = id(g_demand); rdy = id(g_ready); door = d_; cab = id(g_cabin_ok); disp = ds; flt = id(g_fault); tst = id(g_test); }
+            if (id(g_heat_req) != req) { req = id(g_heat_req); if (req) id(ev).execute(1, id(g_start_rem) ? 1 : 0); else { id(ev).execute(2, id(g_stop_why)); id(g_stop_why) = 0; } }
+            if (id(g_fault) != flt) { if (id(g_fault)) id(ev).execute(4, id(g_fault)); else id(ev).execute(5, flt); flt = id(g_fault); }
+            if (id(g_demand) != dem) { dem = id(g_demand); id(ev).execute(6, dem ? 1 : 0); }
+            if (id(g_ready) != rdy) { rdy = id(g_ready); if (rdy) id(ev).execute(7, (int) id(t_cabin).state); }
+            if (d_ != door) { door = d_; id(ev).execute(8, door ? 1 : 0); }
+            if (id(g_cabin_ok) != cab) { cab = id(g_cabin_ok); id(ev).execute(9, cab ? 1 : 0); }
+            if (id(g_test) != tst) { tst = id(g_test); id(ev).execute(10, tst); }
+            if (ds != disp) { disp = ds; id(ev).execute(13, ds ? 1 : 0); } }
