@@ -106,7 +106,7 @@ Teplota = target temperature, Po nahřátí = session length once ready, Světlo
 | Path | Content |
 |---|---|
 | [docs/how-it-works.md](docs/how-it-works.md) | the old system, safety layers, programs, measuring |
-| [docs/wiring.md](docs/wiring.md) | GPIOs, ribbon, RJ12 re-pin, link, display cable, CTs, board M |
+| [docs/wiring.md](docs/wiring.md) | GPIOs, ribbon, RJ12 plug, link, display cable, CTs, board M |
 | [docs/ha-entities.md](docs/ha-entities.md) | Home Assistant entities |
 | [BOM.md](BOM.md) | parts |
 | [hardware/schematic.svg](hardware/schematic.svg) | complete schematic (net labels), [netlist.txt](hardware/netlist.txt) as a pin list |
@@ -125,7 +125,8 @@ Teplota = target temperature, Po nahřátí = session length once ready, Světlo
    row 1 → row 3 ≈ 19 V, row 1 → row 2 ≈ 1 V. Then switch off.
 2. Print the trays, cover and holders (PC-FR, ASA-FR or PETG-V0: there is mains in the box), drill the backplate with
    the template, solder the boards from the build sheets. Check every board with a meter before power.
-3. Re-pin the cabin sensor's RJ12 plug (table in the wiring doc). Make a new 16-wire ribbon with an IDC plug at each end.
+3. Check the cabin sensor's wire colours against the RJ12 table in the wiring doc. Make a new 16-wire ribbon with an IDC
+   plug at each end.
 4. Copy `esphome/secrets.yaml.example` to `secrets.yaml` and fill it in. Flash `sauna-controller.yaml` to the ESP32-C6
    and `sauna-display-7.yaml` to the display over USB; later updates go over WiFi. In `packages/sauna-core.yaml`,
    replace the house-specific entity IDs (weather, leak sensors) with yours or delete them.

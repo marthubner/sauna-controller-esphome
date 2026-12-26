@@ -2,7 +2,7 @@
 
     python src/hardware/gen_connectors.py  -> hardware/connectors.png
 
-Left: the cabin sensor RJ12 (6P6C) plug, wire colour per contact (re-pinned for board B) and where each goes.
+Left: the cabin sensor RJ12 (6P6C) plug, wire colour per contact (original order) and where each goes.
 Right: the 2x8 SA-M3 header / ribbon: what each row carries.
 """
 import pathlib
@@ -13,18 +13,18 @@ from matplotlib.patches import Rectangle, FancyBboxPatch
 
 OUT = pathlib.Path(__file__).resolve().parents[2] / "hardware" / "connectors.png"
 
-PLUG = [  # contact, wire colour (draw), label colour, signal, board B / sensor end
-    (1, "#d32f2f", "red", "5 V (sensor VDD)", "board A 5 V via link 11  ->  DS1820 VDD"),
-    (2, "#f5f5f5", "white", "DQ (1-Wire data)", "R9 100 Ω -> GPIO7, 4.7 k pull-up to 3.3 V"),
-    (3, "#212121", "black", "rail OUT to the fuse", "SA-M3 ~19 V (ribbon row 3) -> 128 °C thermal fuse"),
-    (4, "#bdbdbd", "bare", "GND", "DS1820 GND (both bare cores)"),
-    (5, "#1e88e5", "blue", "rail BACK from the fuse", "BC327 emitter + sense divider -> GPIO18"),
-    (6, None, "empty", "–", "not connected"),
+PLUG = [  # contact, wire colour (draw), label colour, signal, board B / sensor end - original wire order, looking into the plug
+    (1, "#f5f5f5", "white", "DQ (1-Wire data)", "R9 100 Ω -> GPIO7, 4.7 k pull-up to 3.3 V"),
+    (2, "#d32f2f", "red", "5 V (sensor VDD)", "board A 5 V via link 11  ->  DS1820 VDD"),
+    (3, "#bdbdbd", "bare", "GND", "DS1820 GND"),
+    (4, "#212121", "black", "thermal fuse, one end", "SA-M3 rail ~19 V (ribbon row 3) -> 128 °C fuse"),
+    (5, None, "empty", "–", "not connected"),
+    (6, "#1e88e5", "blue", "thermal fuse, other end", "rail back -> BC327 emitter + sense divider -> GPIO18"),
 ]
 ROWS = [  # row, signal, detail, colour
     (1, "GND", "red ribbon wire; SA-M3 end next to its big capacitor", "#212121"),
     (2, "coil supply IN", "BC327 collector (watchdog switch) -> common of all 4 coils", "#c0ca33"),
-    (3, "rail OUT ~19 V", "unregulated SA-M3 DC -> RJ12 contact 3 -> thermal fuse", "#f4511e"),
+    (3, "rail OUT ~19 V", "unregulated SA-M3 DC -> RJ12 contact 4 (black) -> thermal fuse", "#f4511e"),
     (4, "light relay", "GPIO20 -> 1k RS1 (NPN base input, HIGH = on)", "#8e24aa"),
     (5, "–", "not used", "#9e9e9e"),
     (6, "heater L1 (left relay)", "GPIO21 -> 1k RS2", "#1e88e5"),
@@ -34,7 +34,7 @@ ROWS = [  # row, signal, detail, colour
 
 fig = plt.figure(figsize=(17, 7.6))
 ax = fig.add_axes([0.01, 0.02, 0.48, 0.9]); ax.set_xlim(0, 100); ax.set_ylim(0, 80); ax.axis("off")
-ax.set_title("Cabin sensor plug (RJ12 6P6C) – contacts facing you, latch DOWN, cable away", fontsize=12, weight="bold", loc="left")
+ax.set_title("Cabin sensor plug (RJ12 6P6C), original wire order – looking into the plug", fontsize=12, weight="bold", loc="left")
 ax.add_patch(FancyBboxPatch((4, 22), 30, 38, boxstyle="round,pad=0.5,rounding_size=2", fc="#eceff1", ec="#455a64", lw=2))
 ax.add_patch(Rectangle((14, 18), 10, 5, fc="#cfd8dc", ec="#455a64"))
 ax.text(19, 15, "latch", ha="center", fontsize=9, color="#455a64")
@@ -50,10 +50,10 @@ for i, (n, col, cname, sig, dest) in enumerate(PLUG):
     y = 72 - i * 9.5
     ax.text(41, y + 1.2, f"{n}  {cname}: {sig}", fontsize=10.5, weight="bold", va="center")
     ax.text(41, y - 2.6, dest, fontsize=9, color="#455a64", va="center")
-ax.text(2, 9, "Check which contact is 1 with a meter before crimping/soldering (the jack on board B: contact 1 at (5,7)).\n"
-              "The original SaunaTop panel used: 1 white, 2 red, 3 bare, 4 black, 5 empty, 6 blue (same cable, other order).\n"
-              "Re-pin the plug back before ever plugging the old panel in again.  Contacts 3 + 5 = the thermal fuse loop:\n"
-              "it is in series with ALL relay coils, so an overheated cabin cuts the heater in hardware.", fontsize=9, color="#b71c1c", va="top")
+ax.text(2, 9, "Sensor head, cable and plug are all original; board B's jack is wired to match.\n"
+              "Check your own head with a meter (DS1820, flat face to you: GND, DQ, VDD).\n"
+              "Contacts 4 + 6 = the thermal fuse loop, in series with ALL relay coils: an overheated cabin\n"
+              "cuts the heater in hardware. Board B jack: contact 1 at hole (5,7), check with a meter.", fontsize=9, color="#b71c1c", va="top")
 
 bx = fig.add_axes([0.51, 0.02, 0.48, 0.9]); bx.set_xlim(0, 100); bx.set_ylim(0, 80); bx.axis("off")
 bx.set_title("SA-M3 header / 16-wire ribbon – rows (top + bottom pin of a row = same signal)", fontsize=12, weight="bold", loc="left")

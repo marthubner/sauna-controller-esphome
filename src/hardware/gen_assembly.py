@@ -90,7 +90,7 @@ cable("16-wire ribbon (IDC both ends, red = row 1 = GND): SA-M3 header -> board 
       [centre(HDR), (centre(HDR)[0] - 4, 79.0), (pad("B", "J1")[0] + 9, 79.0), (pad("B", "J1")[0] + 9, pad("B", "J1")[1])], w=5.0)
 cable("display cable 4 wires (5V, GND, TX, RX) with a JST-SM inline plug: board A pads -> display P1 / P4", "#5e35b1",
       [pad("A", "D5"), (pad("A", "D5")[0] - 6, 14.0), (75.0, 14.0), (75.0, 60.0), DISP_PLUG], ls="--")
-cable("cabin sensor: original 6-wire cable from the wall (plug re-pinned, docs/wiring.md) -> RJ12 into board B J2 from below", "#8e24aa",
+cable("cabin sensor: original 6-wire cable from the wall (original plug) -> RJ12 into board B J2 from below", "#8e24aa",
       [(HOLE[0] - 8, HOLE[1] - 2), (60.0, 12.0), (14.0, 12.0), (12.5, 33.0), (12.5, 40.0)], w=2.4)
 cable("door reed: SiHF 2 x 0.5 from the door frame (through the wall) -> board B door terminal J3", "#fbc02d",
       [(HOLE[0] - 6, HOLE[1] + 3), (66.0, 15.0), (30.0, 15.0), (pad("B", "J3")[0] + 3, 37.0), (pad("B", "J3")[0] + 3, 41.0)], w=2.0)

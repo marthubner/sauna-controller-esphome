@@ -36,7 +36,7 @@ The relay coils share one supply pin on the SA-M3 header (row 2). That pin is fe
 for any relay to pull in:
 
 ```
-SA-M3 rail ~19 V (row 3) -> RJ12 3 -> 128 °C fuse in the cabin -> RJ12 5 -> BC327 (watchdog) -> row 2 -> all 4 coils
+SA-M3 rail ~19 V (row 3) -> RJ12 4 (black) -> 128 °C fuse in the cabin -> RJ12 6 (blue) -> BC327 (watchdog) -> row 2 -> all 4 coils
 ```
 
 ## Safety layers

@@ -28,7 +28,7 @@ same signal. Row 1 is the pin next to the SA-M3's big electrolytic capacitor.
 |---|---|---|
 | 1 | GND | GND |
 | 2 | coil supply **into** the SA-M3 (common of all 4 relay coils) | BC327 collector |
-| 3 | unregulated DC **out of** the SA-M3, ~19 V idle, ~17 V with relays on | → RJ12 contact 3 → thermal fuse |
+| 3 | unregulated DC **out of** the SA-M3, ~19 V idle, ~17 V with relays on | → RJ12 contact 4 (black) → thermal fuse |
 | 4 | light relay input | RS1 1 k ← GPIO20 |
 | 5 | – | – |
 | 6 | heater relay L1 (left) | RS2 1 k ← GPIO21 |
@@ -47,26 +47,26 @@ row 1 → row 2 ≈ 1 V. A resistance measurement on an unpowered SA-M3 does not
 ## Cabin sensor (RJ12 6P6C)
 
 The cabin sensor head EDS SA-C1-1 contains a Dallas **DS1820** (1-Wire) and a **128 °C thermal fuse**. The original
-6-wire cable stays; only the contacts in the RJ12 plug were re-ordered for board B:
+sensor head, 6-wire cable and RJ12 plug stay exactly as they were. Wire order in the plug, looking into it:
 
-| Contact | Wire | Signal | Original SA-P4 order |
-|---|---|---|---|
-| 1 | red | 5 V, DS1820 VDD (board A 5 V via link wire 11) | white |
-| 2 | white | DQ, 1-Wire data (100 Ω → GPIO7, 4.7 kΩ pull-up to 3.3 V) | red |
-| 3 | black | rail out to the thermal fuse (SA-M3 row 3) | bare |
-| 4 | bare | GND | black |
-| 5 | blue | rail back from the fuse → BC327 emitter + sense divider | empty |
-| 6 | – | not connected | blue |
+| Contact | Wire | Signal |
+|---|---|---|
+| 1 | white | DQ, 1-Wire data (100 Ω → GPIO7, 4.7 kΩ pull-up to 3.3 V) |
+| 2 | red | 5 V, DS1820 VDD (board A 5 V via link wire 11) |
+| 3 | bare | GND |
+| 4 | black | thermal fuse, one end: rail out (SA-M3 row 3) |
+| 5 | – | not connected |
+| 6 | blue | thermal fuse, other end: rail back → BC327 emitter + sense divider |
 
-Contacts 3 and 5 are the fuse loop. It sits in series with **all** relay coils, so an overheated cabin switches the
-heater off in hardware, whatever the firmware does. GPIO18 sees the rail after the fuse, so the firmware knows when the
-fuse has blown or the plug is out.
+Contacts 4 and 6 are the fuse loop; which end gets the rail does not matter. The loop sits in series with **all** relay
+coils, so an overheated cabin switches the heater off in hardware, whatever the firmware does. GPIO18 sees the rail
+after the fuse, so the firmware knows when the fuse has blown or the plug is out.
 
-Check with a meter which leg of your jack is contact 1 before soldering it (on board B it must land on hole (5,7)), and
-which contact of the plug is 1 before re-pinning. The DS1820 runs on 5 V here; whether it would also run on 3.3 V over
-this cable was not tested.
+Nothing was changed on the sensor side; board B's jack is wired to match the original plug. Check your own head before
+you rely on the colours: the DS1820 pinout (flat face towards you) is GND, DQ, VDD from left to right.
 
-To plug the old panel in again, put the plug back into the original order first.
+Check with a meter which leg of the jack is contact 1 before soldering it (on board B it must land on hole (5,7)).
+The DS1820 runs on 5 V here; whether it would also run on 3.3 V over this cable was not tested.
 
 ## Link between board A and board B (11 wires, ~6–8 cm)
 

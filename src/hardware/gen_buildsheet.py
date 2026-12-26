@@ -158,7 +158,7 @@ INFO = {
             "6  J3 door terminal, J2 RJ12 (contact 1 on (5,7)!), J1 box header. Q1 last: Kapton under it, legs bent down.",
             "7  Lay the wires on the solder side in the order of the list.",
             "8  Link leads L1-L11 into (19..29,1), ~8 cm, in order. At fitting: solder each to board A's 'link n' pad.",
-            "9  Meter, no power: 3V3-GND, 5V-GND, VRAW-GND, VRAW_F-GND, COIL_SUP-GND not short; J2 contact 3 (4,7) to contact 5 (3,7) OPEN.",
+            "9  Meter, no power: 3V3-GND, 5V-GND, VRAW-GND, VRAW_F-GND, COIL_SUP-GND not short; J2 contact 4 (4,8) to contact 6 (3,8) OPEN.",
             "10 74HC123 into its socket (notch LEFT). Bench: ESP running -> Q1 gate ~3 V; ESP held in reset (BOOT/EN) -> gate 0 V.",
             "11 Foam pad on the 3 relay tops, tray-B on them + its 2 spacers (M3 x 6 csk), board on the tray with the 2 screws.",
             "12 First live test (heater breaker OFF): ribbon + cabin sensor plugged, J1 row 3 (14,12) reads ~19 V to GND, the display's service page clicks light / L1 / L2 / L3.",

@@ -44,7 +44,7 @@ box(30, 100, 280, 120, "Mains 3N~ 400 V", ["house breaker, heater supply", "L1 +
 box(30, 270, 280, 150, "EDS SA-M3 power board", ["(kept) 3 heater relays L1-L3", "+ light relay", "own transformer: ~19 V DC",
                                                   "inputs = NPN bases, HIGH = on"], "#eceff1", "#455a64", dash=True)
 box(30, 480, 280, 100, "SAWO SCA-60NS heater", ["6 kW, 3 x 2 kW elements", "each phase through its own CT"], "#fff3e0", "#ef6c00", dash=True)
-box(30, 630, 280, 140, "Cabin", ["sensor head EDS SA-C1-1:", "DS1820 + 128 °C thermal fuse", "6-wire cable, RJ12 (re-pinned)",
+box(30, 630, 280, 140, "Cabin", ["sensor head EDS SA-C1-1:", "DS1820 + 128 °C thermal fuse", "original cable + RJ12 plug",
                                   "door reed (new), cabin light"], "#f3e5f5", "#6a1b9a", dash=True)
 
 # new boards

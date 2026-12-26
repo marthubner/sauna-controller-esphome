@@ -40,7 +40,7 @@ cabin sensor head (EDS SA-C1-1) and the cabling. Positions on the boards are in 
 | 100 µF / 35 V, 2 × 100 nF | 1 + 2 | |
 | **P6KE6.8A** TVS | 1 | door line only. **No TVS on the 1-Wire line** (see the README) |
 | 2 × 8 box header 2.54 mm + 2 × IDC plug 2 × 8 + 16-wire 1.27 mm flat cable, ~20 cm | 1 + 2 + 1 | new ribbon to the SA-M3 header, the old panel stays as it is |
-| RJ12 6P6C PCB jack | 1 | takes the original cabin sensor plug (re-pinned, see `docs/wiring.md`) |
+| RJ12 6P6C PCB jack | 1 | takes the original cabin sensor plug (pinout in `docs/wiring.md`) |
 | Screw terminal 5.08 mm 2-pole (WJ500V) | 1 | door reed |
 | Perfboard | 34 × 15 holes | L-shaped |
 

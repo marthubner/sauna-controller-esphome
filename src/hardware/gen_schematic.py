@@ -35,8 +35,8 @@ part("K0", "off", "conn", "SA-M3 2x8 header (kept board)", K0, 1780, 1210,
      note="rows 4/6/7/8: NPN bases, HIGH = on; 2 = coil common in; 3 = ~19 V out")
 
 part("SENS", "off", "conn", "cabin sensor head (orig.)",
-     [("1 red: DS1820 VDD", "5V"), ("2 white: DQ", "DQ_EXT"), ("3 black: fuse", "VRAW"), ("4 bare: GND", "GND"),
-      ("5 blue: fuse", "VRAW_F"), ("6 –", "nc")], 40, 1240,
+     [("1 white: DQ", "DQ_EXT"), ("2 red: DS1820 VDD", "5V"), ("3 bare: GND", "GND"), ("4 black: fuse", "VRAW"),
+      ("5 –", "nc"), ("6 blue: fuse", "VRAW_F")], 40, 1240,
      note="EDS SA-C1-1: Dallas DS1820 + 128 °C fuse in series with ALL coils")
 part("DOOR", "off", "conn", "door reed MKA-14103 (NO)", [("a", "DOOR_EXT"), ("b", "GND")], 40, 1480,
      note="closed by the magnet = door closed; a cut cable reads 'open'")
@@ -71,8 +71,8 @@ part("B-R6", "B", "two", "10k", [("", "SENSE_2"), ("", "COIL_SENSE")], 860, 1780
 part("B-R7", "B", "two", "5k6", [("", "COIL_SENSE"), ("", "GND")], 860, 1830,
      note="19 V -> 3.0 V, 21 V (+10 % mains) -> 3.3 V: never more than 5k6")
 part("B-J2", "B", "conn", "RJ12 6P6C jack",
-     [("1", "5V"), ("2", "DQ_EXT"), ("3", "VRAW"), ("4", "GND"), ("5", "VRAW_F"), ("6", "nc")], 330, 1400, left=True,
-     note="original cabin plug (re-pinned, see docs/wiring.md)")
+     [("1", "DQ_EXT"), ("2", "5V"), ("3", "GND"), ("4", "VRAW"), ("5", "nc"), ("6", "VRAW_F")], 330, 1400, left=True,
+     note="original cabin plug, original wire order")
 part("B-R8", "B", "two", "4k7", [("", "3V3"), ("", "DQ")], 600, 1470, note="1-Wire pull-up to 3.3 V (sensor runs on 5 V)")
 part("B-R9", "B", "two", "100R", [("", "DQ"), ("", "DQ_EXT")], 600, 1520, note="series; NO TVS on this line (capacitance kills 1-Wire)")
 part("B-J3", "B", "conn", "door terminal 5.08 2P", [("1", "DOOR_EXT"), ("2", "GND")], 330, 1690, left=True)
