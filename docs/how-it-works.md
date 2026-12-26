@@ -67,9 +67,10 @@ someone has looked at the sauna.
 ## Starting from Home Assistant
 
 A start from the panel or from a plan set on the panel needs nothing else. A start from Home Assistant (a remote start)
-is accepted only if the door has not been opened since the panel was last used, and only while "start from HA" is
-allowed. That is meant to show that someone has checked the cabin. The Home Assistant card asks for a confirmation
-before it sends the start.
+needs a cabin check: the controller accepts it only with the door closed and only if nobody has opened the door since
+the cabin was last checked. Using the panel counts as a check, and so does `button.sauna_kabina_zkontrolovana`.
+The Home Assistant card handles this in one step: its start confirmation ("nothing lies on or near the heater, nobody is
+shut in the cabin") presses the cabin-check button and then starts.
 
 ## Programs
 

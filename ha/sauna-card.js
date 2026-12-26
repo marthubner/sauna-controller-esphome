@@ -12,7 +12,7 @@ const E = {
   ready: 'binary_sensor.sauna_pripraveno', heat: 'binary_sensor.sauna_topeni', door: 'binary_sensor.sauna_dvere_otevrene',
   fault: 'binary_sensor.sauna_porucha', ftxt: 'sensor.sauna_porucha_popis', ack: 'button.sauna_potvrdit_poruchu',
   online: 'binary_sensor.sauna_stav', left: 'sensor.sauna_zbyva', pwr: 'sensor.sauna_vykon', kwh: 'sensor.sauna_energie_dnes',
-  remote: 'binary_sensor.sauna_start_z_ha_povolen', wk: 'switch.sauna_tydenni_plan',
+  remote: 'binary_sensor.sauna_start_z_ha_povolen', wk: 'switch.sauna_tydenni_plan', cab: 'button.sauna_kabina_zkontrolovana',
 };
 const SV = {
   disp: 'binary_sensor.sauna_displej_spojeni', fuse: 'binary_sensor.sauna_napajeni_rele_tepelna_pojistka', volt: 'sensor.sauna_napeti_l1',
@@ -62,7 +62,6 @@ class SaunaCard extends HTMLElement {
     const online = this.s(E.online) !== 'off' && this.st(E.sw) && this.s(E.sw) !== 'unavailable';
     const on = this.on(E.sw), ready = this.on(E.ready), door = this.on(E.door), fault = this.on(E.fault);
     const t = this.n(E.t), tg = this.n(E.tgt), len = this.n(E.len), left = this.n(E.left);
-    const remoteOk = this.st(E.remote) ? this.on(E.remote) : true;
     // alert bar (one, most important first)
     let al = '';
     if (!online) al = this._alert(C.err, 'mdi:lan-disconnect', 'Řídicí jednotka sauny je bez spojení');
@@ -88,13 +87,13 @@ class SaunaCard extends HTMLElement {
     let mb;
     if (!online || fault) mb = `<button class="main" disabled>${on ? 'Vypnout' : 'Zapnout'}</button>`;
     else if (on) mb = `<button class="main stop" data-act="stop">Vypnout</button>`;
-    else if (!remoteOk) mb = `<button class="main" disabled>Zapnout</button>`;
+    else if (door) mb = `<button class="main" disabled>Zapnout</button>`;   // the controller refuses a remote start with the door open
     else mb = `<button class="main go" data-act="start">Zapnout</button>`;
-    if (this._ask && (on || !online || fault || !remoteOk)) this._ask = false;
-    this._askHtml = this._ask ? `<div class="askw"><div class="ask"><div class="aq"><b>Zapnout saunu?</b><span>Zkontrolujte, že na kamnech ani v jejich blízkosti nic neleží a v kabině nikdo není zavřený.</span></div>
-      <div class="aa"><button class="main" data-act="ask-no">Zrušit</button><button class="main go" data-act="ask-yes">Zapnout</button></div></div></div>` : '';   // overlay: nothing in the flyout moves
+    if (this._ask && (on || !online || fault || door)) this._ask = false;
+    this._askHtml = this._ask ? `<div class="askw"><div class="ask"><div class="aq"><b>Zapnout saunu?</b><span>Potvrzujete, že na kamnech ani v jejich blízkosti nic neleží a v kabině nikdo není zavřený.</span></div>
+      <div class="aa"><button class="main" data-act="ask-no">Zrušit</button><button class="main go" data-act="ask-yes">Ano, zapnout</button></div></div></div>` : '';   // overlay: nothing in the flyout moves
     const note = this._msg ? `<div class="note">${this._msg}</div>`
-      : (online && !on && !fault && !remoteOk ? `<div class="note"><ha-icon icon="mdi:shield-lock-outline"></ha-icon><span>Dveře byly od posledního použití panelu otevřené. Zapněte saunu na panelu u sauny.</span></div>` : '');
+      : (online && !on && !fault && door ? `<div class="note"><ha-icon icon="mdi:door-open"></ha-icon><span>Dveře sauny jsou otevřené. Po zavření půjde sauna zapnout.</span></div>` : '');
     // program chips
     const cur = this.s(E.prog);
     const chips = PROGS.map(p => `<button class="chip ${cur === p[0] ? 'sel' : ''}" data-act="prog" data-v="${p[0]}" ${online ? '' : 'disabled'}>${p[0]}<span>${p[1]} °C</span></button>`).join('')
@@ -202,7 +201,7 @@ ${inCard ? `<button class="back" data-act="view" data-v="control"><ha-icon icon=
     h += this._li('mdi:chip', 'Řídicí jednotka', 'relé, čidla, plán', ctl ? 'připojeno' : 'bez spojení', ctl ? okc : bad, E.online);
     h += this._li('mdi:tablet', 'Panel u sauny', 'displej 7"', disp ? 'připojeno' : 'bez spojení', disp ? okc : bad, SV.disp);
     h += this._li('mdi:fuse', 'Napájení relé', 'za tepelnou pojistkou', fuse ? 'v pořádku' : 'vypnuto', fuse ? okc : (this.on(E.sw) ? bad : mid), SV.fuse);
-    if (remote !== null) h += this._li('mdi:shield-lock-outline', 'Zapnutí z Home Assistant', remote ? 'dveře od použití panelu zavřené' : 'dveře byly otevřené – zapnout jde jen na panelu', remote ? 'povoleno' : 'zablokováno', remote ? okc : mid, E.remote);
+    if (remote !== null) h += this._li('mdi:shield-lock-outline', 'Zapnutí z Home Assistant', this.on(E.door) ? 'nejdřív zavřete dveře' : 'po potvrzení kontroly kabiny', this.on(E.door) ? 'dveře otevřené' : 'povoleno', this.on(E.door) ? mid : okc, E.remote);
     h += this._li('mdi:sine-wave', 'Napětí sítě', 'L1, norma 207–253 V', isNaN(v) ? '–' : `${Math.round(v)} V`, isNaN(v) ? null : (v < 207 || v > 253 ? mid : okc), SV.volt);
     // phases: while heating each should carry ~8,3 A (6 kW / 3 / 245 V)
     const ph = [['L1', SV.i1], ['L2', SV.i2], ['L3', SV.i3]].map(([n, e]) => { const a = N(e); const low = heat && !(a > 2);
@@ -236,9 +235,11 @@ ${inCard ? `<button class="back" data-act="view" data-v="control"><ha-icon icon=
     if (a === 'ask-no') { this._ask = false; clearTimeout(this._askT); this._sig = ''; this.hass = h; return; }
     if (a === 'ask-yes') {
       this._ask = false; clearTimeout(this._askT);
-      this._msg = ''; h.callService('switch', 'turn_on', { entity_id: E.sw });
+      this._msg = '';   // the confirmation IS the cabin check: mark it first, then start (the controller needs both, in this order)
+      Promise.resolve(h.callService('button', 'press', { entity_id: E.cab })).catch(() => {})
+        .then(() => h.callService('switch', 'turn_on', { entity_id: E.sw }));
       clearTimeout(this._chk); this._chk = setTimeout(() => {   // the controller can refuse (door / fault): say so
-        if (this.s(E.sw) !== 'on') { this._msg = '<ha-icon icon="mdi:alert-circle-outline"></ha-icon><span>Sauna se nezapnula. Zapněte ji na panelu u sauny (dveře byly otevřené nebo je porucha).</span>'; this._sig = ''; this.hass = this._h;
+        if (this.s(E.sw) !== 'on') { this._msg = '<ha-icon icon="mdi:alert-circle-outline"></ha-icon><span>Sauna se nezapnula (dveře otevřené nebo porucha). Zkuste to znovu nebo ji zapněte na panelu u sauny.</span>'; this._sig = ''; this.hass = this._h;
           setTimeout(() => { this._msg = ''; this._sig = ''; this.hass = this._h; }, 15000); } }, 6000);
     }
     else if (a === 'stop') h.callService('switch', 'turn_off', { entity_id: E.sw });

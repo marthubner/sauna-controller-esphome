@@ -15,8 +15,8 @@ controls may use the same boards, but that is not verified.
 - Mains voltage, the three heater phase currents, power and energy
 - Independent safety layers: the original 128 °C thermal fuse, a hardware watchdog in the relay coil supply, and firmware
   checks (overheat, sensor fault, no temperature rise, stuck relay, phase loss, 6 h limit, door)
-- A start from Home Assistant only when nobody has opened the door since the panel was last used, plus a confirmation
-  on the card
+- A start from Home Assistant only with the door closed and after a confirmation on the card that the heater is clear
+  (the confirmation counts as the cabin check)
 - Room temperature, humidity, ambient light and proximity at the panel
 
 Everything is local: ESPHome native API, no cloud. The UI is in Czech. Entities: [docs/ha-entities.md](docs/ha-entities.md).
