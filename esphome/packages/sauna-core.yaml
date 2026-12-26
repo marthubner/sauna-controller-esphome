@@ -448,6 +448,7 @@ sensor:
     temperature:
       name: Room Temperature
       id: room_t
+      filters: [{offset: -2.2}]   # SHT40 self-heating in the cover: -2.2 C vs the room Tado (2026-12-26)
       accuracy_decimals: 1
       on_value: {then: [lambda: 'id(g_room_t) = x; id(g_sht_ms) = millis();']}
     humidity:

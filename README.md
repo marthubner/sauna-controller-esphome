@@ -161,8 +161,9 @@ Teplota = target temperature, Po nahřátí = session length once ready, Světlo
 - The door reed is not fitted yet, so the door pause and the HA start gate are not tested with a real door. An open
   door terminal reads as "door open". The door magnet holder STL fails the print check (two
   bodies, needs support) and is untested.
-- The SHT40 in the cover reads about 2 °C high from the display's own heat, more while the sauna is hot. No offset is
-  applied in the firmware.
+- The SHT40 in the cover reads about 2.2 °C high from the display's own heat; the firmware subtracts 2.2 °C (checked
+  against a Tado in the same room). During a session it still reads about 1 °C high; that was measured only with the
+  sauna at 40–47 °C, not at full temperature.
 - The display's diagnostics page labels the coil supply "12 V"; it is the ~19 V rail.
 - The DS1820 is powered with 5 V. 3.3 V was not tried.
 - The firmware still contains some house-specific Home Assistant entity IDs (see step 4 above).

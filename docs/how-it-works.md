@@ -94,7 +94,7 @@ switches itself off 15 minutes after a session.
 - **Power and energy**: voltage × the three currents, summed per day and in total.
 - **Cabin temperature**: the original DS1820 over 1-Wire, 4.7 kΩ pull-up to 3.3 V, 100 Ω series resistor.
 - **Display sensors**: SHT40 room temperature and humidity, VL53L0X wakes the screen when someone steps up, VEML7700 dims
-  the backlight. The SHT40 sits inside the cover and reads about 2 °C high from the display's own heat.
+  the backlight. The SHT40 sits inside the cover and reads about 2.2 °C high from the display's own heat; the firmware subtracts that.
 
 ## Display
 

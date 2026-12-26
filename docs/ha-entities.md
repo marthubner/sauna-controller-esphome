@@ -41,7 +41,7 @@ idle sauna. Device `sauna-controller` (friendly name "Sauna") and device `sauna-
 | Entity | Example | Notes |
 |---|---|---|
 | `light.sauna_display_7_display_backlight` | on | |
-| `sensor.sauna_display_7_room_temperature` | 25.9 °C | SHT40 inside the cover, reads about 2 °C high |
+| `sensor.sauna_display_7_room_temperature` | 25.9 °C | SHT40 inside the cover, −2.2 °C offset for self-heating |
 | `sensor.sauna_display_7_room_humidity` | 58.6 % | |
 | `sensor.sauna_display_7_room_light` | 0 lx | VEML7700 |
 | `sensor.sauna_display_7_panel_proximity` | | VL53L0X |
