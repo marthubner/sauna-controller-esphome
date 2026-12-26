@@ -56,6 +56,15 @@ class SaunaCard extends HTMLElement {
       r.addEventListener('focusin', e => { if (e.target.matches('input')) this._edit = true; });
       r.addEventListener('focusout', e => { if (e.target.matches('input')) { this._edit = false; setTimeout(() => { if (!this._edit) { this._sig = ''; this.hass = this._h; } }, 300); } }); }
     if (this._edit) return;
+    // a value set here stays shown until HA reports it (no jump back to the old state on slow replies); 10 s fallback
+    this._pT = this._pT || {};
+    for (const e of Object.keys(this._p)) {
+      const pv = String(this._p[e]), st = h.states[e]?.state, pt = this._pT[e];
+      if (!pt || pt.v !== pv) { this._pT[e] = { v: pv, t: Date.now() }; continue; }
+      const same = st != null && (e === OP.at ? Math.abs(new Date(st.replace(' ', 'T')) - new Date(pv.replace(' ', 'T'))) < 30e3
+        : e.startsWith('time.') ? st.slice(0, 5) === pv.slice(0, 5) : parseFloat(st) === parseFloat(pv));
+      if (same || Date.now() - pt.t > 10000) { delete this._p[e]; delete this._pT[e]; }
+    }
     const ids = [...Object.values(E), ...DAYS.flatMap(d => Object.values(DE(d[0]))), ...Object.values(SV), ...Object.values(OP)];
     const sig = ids.map(i => h.states[i]?.state + (i === E.t ? '' : '')).join('|') + '|' + JSON.stringify(this._p) + '|' + this._sel + '|' + this._msg + '|' + this._ptab + '|' + this._view + '|' + !!this._ask + '|' + (h.states[SV.bl]?.attributes?.brightness ?? '')
       + '|' + Math.floor(Date.now() / 60000);
@@ -195,8 +204,7 @@ ${note}
   }
   _setOp(d) {   // show at once, save after a short pause (several taps = one call)
     const v = dtStr(d), h = this._h; this._p[OP.at] = v; this._sig = ''; this.hass = h;
-    clearTimeout(this._pt); this._pt = setTimeout(() => { h.callService('datetime', 'set_value', { entity_id: OP.at, datetime: v });
-      setTimeout(() => { delete this._p[OP.at]; this._sig = ''; this.hass = this._h; }, 1500); }, 500);
+    clearTimeout(this._pt); this._pt = setTimeout(() => { h.callService('datetime', 'set_value', { entity_id: OP.at, datetime: v }); }, 500);
   }
   _plan(inCard) {
     const wk = this.on(E.wk), po = this.on(OP.on), hasOnce = !!this.st(OP.on);
@@ -361,7 +369,7 @@ ${tab === 'once' ? this._planOnce(cab) : this._planWeek(hasOnce ? cab : '')}`;
     else if (a === 'step') {
       const e = b.dataset.e, v = Math.max(+b.dataset.min, Math.min(+b.dataset.max, this.n(e) + +b.dataset.d));
       this._p[e] = v; this._sig = ''; this.hass = h;
-      clearTimeout(this['_t' + e]); this['_t' + e] = setTimeout(() => { h.callService('number', 'set_value', { entity_id: e, value: v }); setTimeout(() => { delete this._p[e]; this._sig = ''; this.hass = this._h; }, 1500); }, 400);
+      clearTimeout(this['_t' + e]); this['_t' + e] = setTimeout(() => { h.callService('number', 'set_value', { entity_id: e, value: v }); }, 400);
     }
     else if (a === 'wk') h.callService('switch', 'toggle', { entity_id: E.wk });
     else if (a === 'ptab') { this._ptab = b.dataset.v; this._sig = ''; this.hass = h; }
@@ -373,10 +381,9 @@ ${tab === 'once' ? this._planOnce(cab) : this._planWeek(hasOnce ? cab : '')}`;
       let d = this._opDraft(); if (d <= new Date()) d = this._opSoon();
       const v = dtStr(d), go = () => h.callService('switch', 'turn_on', { entity_id: OP.on });
       clearTimeout(this._pt); this._p[OP.at] = v;
-      const done = () => setTimeout(() => { delete this._p[OP.at]; this._sig = ''; this.hass = this._h; }, 1500);
       const cur = new Date((this.s(OP.at) || '').replace(' ', 'T'));   // state is ISO (UTC), v is local: compare as times
-      if (isNaN(cur) || Math.abs(cur - d) > 30e3) h.callService('datetime', 'set_value', { entity_id: OP.at, datetime: v }).then(go).then(done);
-      else { go(); done(); }
+      if (isNaN(cur) || Math.abs(cur - d) > 30e3) h.callService('datetime', 'set_value', { entity_id: OP.at, datetime: v }).then(go);
+      else go();
     }
     else if (a === 'pprog') h.callService('select', 'select_option', { entity_id: OP.prog, option: b.dataset.v });
     else if (a === 'pday') {   // same time on another day; a time already over today -> the earliest possible
@@ -400,7 +407,7 @@ ${tab === 'once' ? this._planOnce(cab) : this._planWeek(hasOnce ? cab : '')}`;
       let m = ((cur[0] * 60 + cur[1] + +b.dataset.d) % 1440 + 1440) % 1440; m = Math.round(m / 15) * 15 % 1440;
       const v = `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
       this._p[e] = v; this._sig = ''; this.hass = h;
-      clearTimeout(this._tt); this._tt = setTimeout(() => { h.callService('time', 'set_value', { entity_id: e, time: v + ':00' }); setTimeout(() => { delete this._p[e]; this._sig = ''; this.hass = this._h; }, 1500); }, 500);
+      clearTimeout(this._tt); this._tt = setTimeout(() => { h.callService('time', 'set_value', { entity_id: e, time: v + ':00' }); }, 500);
     }
   }
 }
@@ -411,11 +418,9 @@ SaunaCard.prototype._input = function (e) {   // typed / picked time
   if (i.dataset.k === 'op') { let d = new Date(this._opDraft()); d.setHours(H, M, 0, 0);
     if (d <= new Date()) { d = this._opSoon(); i.value = `${pad(d.getHours())}:${pad(d.getMinutes())}`; }   // never in the past
     const v = dtStr(d), h = this._h; this._p[OP.at] = v;   // no redraw while the field is open
-    clearTimeout(this._pt); this._pt = setTimeout(() => { h.callService('datetime', 'set_value', { entity_id: OP.at, datetime: v });
-      setTimeout(() => { delete this._p[OP.at]; this._sig = ''; this.hass = this._h; }, 1500); }, 600); }
+    clearTimeout(this._pt); this._pt = setTimeout(() => { h.callService('datetime', 'set_value', { entity_id: OP.at, datetime: v }); }, 600); }
   else if (i.dataset.k === 'wk') { const en = DE(DAYS[this._sel][0]).time, v = `${pad(H)}:${pad(M)}`, h = this._h; this._p[en] = v;
-    clearTimeout(this._tt); this._tt = setTimeout(() => { h.callService('time', 'set_value', { entity_id: en, time: v + ':00' });
-      setTimeout(() => { delete this._p[en]; this._sig = ''; this.hass = this._h; }, 1500); }, 600); }
+    clearTimeout(this._tt); this._tt = setTimeout(() => { h.callService('time', 'set_value', { entity_id: en, time: v + ':00' }); }, 600); }
 };
 
 const CSS = `
