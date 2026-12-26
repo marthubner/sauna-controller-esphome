@@ -1,8 +1,8 @@
 /* sauna-card – Sauna (SAWO 6 kW + ESP32 controller) for David's HA, 26 Dec 2026.
  * Source: sauna-controller/ha/sauna-card.js (registered as an inline dashboard resource).
  *   type: custom:sauna-card            -> now: status, start/stop, program, temperature, length, light
- *   type: custom:sauna-card, mode: plan -> weekly plan: 7-day strip + editor for the chosen day
- *     (in the 'now' card the plan opens in place via the 'Týdenní plán' row, with a 'Zpět' button)
+ *   type: custom:sauna-card, mode: plan -> plans: tab 'Jednorázově' (day row + time field) and tab 'Týdenní plán'
+ *     (7-day strip + editor for the chosen day); in the 'now' card the plan opens in place via the 'Plán' row
  *   type: custom:sauna-card, mode: service -> status list for the subview (connections, fuse, phases, panel)
  * Same words and colours as the 7" panel at the sauna. Everything else (history, currents, service) lives
  * in the subview, not here. */
@@ -51,9 +51,13 @@ class SaunaCard extends HTMLElement {
 
   set hass(h) {
     this._h = h;
-    if (!this.shadowRoot) { this.attachShadow({ mode: 'open' }); this.shadowRoot.addEventListener('click', e => this._click(e)); }
+    if (!this.shadowRoot) { this.attachShadow({ mode: 'open' }); const r = this.shadowRoot; r.addEventListener('click', e => this._click(e));
+      r.addEventListener('change', e => this._input(e));   // time fields: the card must not redraw while one is open
+      r.addEventListener('focusin', e => { if (e.target.matches('input')) this._edit = true; });
+      r.addEventListener('focusout', e => { if (e.target.matches('input')) { this._edit = false; setTimeout(() => { if (!this._edit) { this._sig = ''; this.hass = this._h; } }, 300); } }); }
+    if (this._edit) return;
     const ids = [...Object.values(E), ...DAYS.flatMap(d => Object.values(DE(d[0]))), ...Object.values(SV), ...Object.values(OP)];
-    const sig = ids.map(i => h.states[i]?.state + (i === E.t ? '' : '')).join('|') + '|' + JSON.stringify(this._p) + '|' + this._sel + '|' + this._msg + '|' + this._view + '|' + !!this._ask + '|' + (h.states[SV.bl]?.attributes?.brightness ?? '')
+    const sig = ids.map(i => h.states[i]?.state + (i === E.t ? '' : '')).join('|') + '|' + JSON.stringify(this._p) + '|' + this._sel + '|' + this._msg + '|' + this._ptab + '|' + this._view + '|' + !!this._ask + '|' + (h.states[SV.bl]?.attributes?.brightness ?? '')
       + '|' + Math.floor(Date.now() / 60000);
     if (sig === this._sig) return;
     this._sig = sig;
@@ -172,7 +176,70 @@ ${note}
     }
     return '';
   }
+  _heat(prog) {   // minutes to heat up for a program, from the cabin temperature now (20 °C if unknown)
+    const p = PROGS.find(x => x[0] === prog) || PROGS[0], t = this.n(E.t), t0 = isNaN(t) ? 20 : Math.min(t, p[1]);
+    return Math.max(0, Math.ceil((p[1] - t0) / HEAT_RATE));
+  }
+  _opSoon() {   // earliest sensible ready time: heat-up + 15 min, on a quarter hour
+    const d = new Date(Date.now() + (this._heat(this.s(OP.prog)) + 15) * 60e3); d.setSeconds(0, 0);
+    d.setMinutes(Math.ceil(d.getMinutes() / 15) * 15); return d;
+  }
+  _opDraft() {   // the one-off time shown: the saved one while armed or just edited, else a suggestion (today 18:00 or the earliest possible, late evening -> tomorrow 18:00)
+    const st = this.st(OP.at), v = this._p[OP.at] ?? st?.state, now = new Date();
+    const d = v && !['unknown', 'unavailable'].includes(v) ? new Date(v.replace(' ', 'T')) : null;
+    if (d && !isNaN(d) && (this.on(OP.on) || this._p[OP.at] || (d > now && now - new Date(st.last_changed) < 6 * 3600e3))) return d;
+    let t = this._opSoon(); const ev = new Date(now); ev.setHours(18, 0, 0, 0);
+    if (t < ev) t = ev;
+    if (t.getHours() >= 22 || t.getDate() !== now.getDate()) { t = new Date(ev); t.setDate(t.getDate() + 1); }
+    return t;
+  }
+  _setOp(d) {   // show at once, save after a short pause (several taps = one call)
+    const v = dtStr(d), h = this._h; this._p[OP.at] = v; this._sig = ''; this.hass = h;
+    clearTimeout(this._pt); this._pt = setTimeout(() => { h.callService('datetime', 'set_value', { entity_id: OP.at, datetime: v });
+      setTimeout(() => { delete this._p[OP.at]; this._sig = ''; this.hass = this._h; }, 1500); }, 500);
+  }
   _plan(inCard) {
+    const wk = this.on(E.wk), po = this.on(OP.on), hasOnce = !!this.st(OP.on);
+    const tab = hasOnce ? (this._ptab ?? 'once') : 'week';
+    const cab = `Plán z Home Assistant se spustí, jen když od poslední kontroly kabiny nikdo neotevřel dveře${this.st(E.remote) ? (this.on(E.remote) ? ' (teď splněno)' : ' (teď nesplněno – zkontrolujte kabinu)') : ''}.`;
+    const seg = !hasOnce ? '' : `
+<div class="seg">
+  <button class="sg ${tab === 'once' ? 'sel' : ''}" data-act="ptab" data-v="once"><span class="sgt">Jednorázově</span><span class="sgs ${po ? 'son' : ''}">${po ? 'zapnuto' : 'vypnuto'}</span></button>
+  <button class="sg ${tab === 'week' ? 'sel' : ''}" data-act="ptab" data-v="week"><span class="sgt">Týdenní plán</span><span class="sgs ${wk ? 'son' : ''}">${wk ? 'zapnutý' : 'vypnutý'}</span></button>
+</div>`;
+    return `
+${inCard ? `<button class="back" data-act="view" data-v="control"><ha-icon icon="mdi:chevron-left"></ha-icon>Zpět na saunu</button>` : ''}
+${seg}
+${tab === 'once' ? this._planOnce(cab) : this._planWeek(hasOnce ? cab : '')}`;
+  }
+  _planOnce(cab) {
+    const po = this.on(OP.on), d = this._opDraft(), now = new Date(), pprog = this.s(OP.prog);
+    const t0 = new Date(); t0.setHours(0, 0, 0, 0);
+    const k = Math.round((new Date(d).setHours(0, 0, 0, 0) - t0) / 864e5);
+    const cells = [0, 1, 2, 3, 4, 5, 6].map(i => { const x = new Date(); x.setDate(x.getDate() + i);
+      const lbl = i === 0 ? 'Dnes' : i === 1 ? 'Zítra' : DAYS[(x.getDay() + 6) % 7][1];
+      return `<button class="day ${i === k ? 'on sel' : ''}" data-act="pday" data-k="${i}"><span class="dn">${lbl}</span><span class="dt">${x.getDate()}. ${x.getMonth() + 1}.</span></button>`; }).join('');
+    const chips = PROGS.map(p => `<button class="chip ${pprog === p[0] ? 'sel' : ''}" data-act="pprog" data-v="${p[0]}">${p[0]}<span>${p[1]} °C</span></button>`).join('');
+    const start = new Date(d.getTime() - this._heat(pprog) * 60e3), late = start <= now;
+    const when = `${dayWord(d)} v ${hm(d)}`;
+    return `
+<div class="ph">
+  <div><div class="pt">${po ? 'Zapnuto' : 'Vypnuto'}</div>
+  <div class="ps">${po ? `Připraveno ${when} · ${esc(pprog)}` : 'Vyberte den, čas a program, pak plán zapněte'}</div></div>
+  <button class="tog ${po ? 'ton' : ''}" data-act="pon" aria-label="Jednorázový plán"><span></span></button>
+</div>
+<div class="days pick">${cells}</div>
+<div class="step"><div class="sl">Připraveno v</div><div class="sr">
+  <button data-act="ptime" data-d="-15" aria-label="o 15 minut dřív" ${d.getTime() - 15 * 60e3 <= now.getTime() ? 'disabled' : ''}>−</button>
+  <input class="tin" type="time" step="300" data-k="op" value="${pad(d.getHours())}:${pad(d.getMinutes())}" aria-label="Čas">
+  <button data-act="ptime" data-d="15" aria-label="o 15 minut později">+</button></div></div>
+<div class="chips">${chips}</div>
+<div class="sum ${late ? 'warn' : ''}"><ha-icon icon="${late ? 'mdi:alert-outline' : 'mdi:clock-start'}"></ha-icon><span>${late
+  ? `Do ${hm(d)} se sauna nestihne plně nahřát – zapne se hned po zapnutí plánu.`
+  : `Sauna se zapne ${dayWord(start) === dayWord(d) ? '' : dayWord(start) + ' '}kolem <b>${hm(start)}</b> a bude připravená ${when}.`}</span></div>
+<div class="hint">Platí jen jednou – po spuštění se plán sám vypne. ${cab}</div>`;
+  }
+  _planWeek(cab) {
     const wk = this.on(E.wk), today = (new Date().getDay() + 6) % 7, nx = this._next();
     const sel = this._sel ?? today, d = this._dayInfo(sel);
     let nextIdx = -1;
@@ -183,30 +250,9 @@ ${note}
       return `<button class="day ${x.on ? 'on' : ''} ${i === sel ? 'sel' : ''} ${i === today ? 'today' : ''} ${i === nextIdx ? 'next' : ''}" data-act="day" data-i="${i}">
         <span class="dn">${dd[1]}</span><span class="dt">${x.on ? x.time : '–'}</span><span class="dp">${x.on ? esc(x.prog) : ''}</span></button>`; }).join('');
     const chips = PROGS.map(p => `<button class="chip ${d.prog === p[0] ? 'sel' : ''}" data-act="dprog" data-v="${p[0]}">${p[0]}<span>${p[1]} °C</span></button>`).join('');
-    const po = this.on(OP.on), pat = this._p[OP.at] ?? this.s(OP.at), pd = pat && pat !== 'unknown' ? new Date(pat.replace(' ', 'T')) : null;
-    const pprog = this.s(OP.prog), pchips = PROGS.map(p => `<button class="chip ${pprog === p[0] ? 'sel' : ''}" data-act="pprog" data-v="${p[0]}">${p[0]}<span>${p[1]} °C</span></button>`).join('');
-    const hasOnce = !!this.st(OP.on), tab = hasOnce ? (this._ptab ?? (po && !wk ? 'once' : 'week')) : 'week';
-    const cab = `Plán z Home Assistant se spustí, jen když od poslední kontroly kabiny nikdo neotevřel dveře${this.st(E.remote) ? (this.on(E.remote) ? ' (teď splněno)' : ' (teď nesplněno – zkontrolujte kabinu)') : ''}.`;
-    const seg = !hasOnce ? '' : `
-<div class="seg">
-  <button class="sg ${tab === 'week' ? 'sel' : ''}" data-act="ptab" data-v="week"><span class="sgt">Týdenní plán</span><span class="sgs ${wk ? 'son' : ''}">${wk ? 'zapnutý' : 'vypnutý'}</span></button>
-  <button class="sg ${tab === 'once' ? 'sel' : ''}" data-act="ptab" data-v="once"><span class="sgt">Jednorázově</span><span class="sgs ${po ? 'son' : ''}">${po ? 'zapnuto' : 'vypnuto'}</span></button>
-</div>`;
-    const once = `
-<div class="ph">
-  <div><div class="pt">${po ? 'Zapnuto' : 'Vypnuto'}</div>
-  <div class="ps">${po && pd ? `Sauna bude připravená ${dayWord(pd)} v ${hm(pd)} · ${esc(pprog)}` : 'Nastavte čas a program, pak plán zapněte'}</div></div>
-  <button class="tog ${po ? 'ton' : ''}" data-act="pon" aria-label="Jednorázový plán"><span></span></button>
-</div>
-<div class="ed">
-  <div class="steps one">
-    <div class="step"><div class="sl">Připraveno v</div><div class="sr">
-      <button data-act="ptime" data-d="-15">−</button><span class="sv">${pd ? `${dayWord(pd)} ${hm(pd)}` : '–'}</span><button data-act="ptime" data-d="15">+</button></div></div>
-  </div>
-  <div class="chips">${pchips}</div>
-  <div class="hint">Platí jen jednou – po spuštění se plán sám vypne. ${cab}</div>
-</div>`;
-    const week = `
+    const others = DAYS.map((x, i) => i).filter(i => i !== sel && this._dayInfo(i).on);
+    const differ = d.on && others.some(i => { const x = this._dayInfo(i); return x.raw !== d.raw || x.prog !== d.prog; });
+    return `
 <div class="ph">
   <div><div class="pt">${wk ? 'Zapnutý' : 'Vypnutý'}</div>
   <div class="ps">${wk ? (nx ? `Příště ${nx}` : 'Žádný den není zapnutý') : 'Sauna se podle týdenního plánu nezapne'}</div></div>
@@ -216,17 +262,14 @@ ${note}
 <div class="ed">
   <div class="er"><div class="en">${DAYS[sel][2]}</div>
     <button class="tog ${d.on ? 'ton' : ''}" data-act="don" aria-label="${DAYS[sel][2]}"><span></span></button></div>
-  <div class="steps one ${d.on ? '' : 'dis'}">
-    <div class="step"><div class="sl">Připraveno v</div><div class="sr">
-      <button data-act="dtime" data-d="-15">−</button><span class="sv">${d.time || '–'}</span><button data-act="dtime" data-d="15">+</button></div></div>
-  </div>
+  <div class="step ${d.on ? '' : 'dis'}"><div class="sl">Připraveno v</div><div class="sr">
+    <button data-act="dtime" data-d="-15" aria-label="o 15 minut dřív">−</button>
+    <input class="tin" type="time" step="300" data-k="wk" value="${d.raw || '18:00'}" aria-label="Čas">
+    <button data-act="dtime" data-d="15" aria-label="o 15 minut později">+</button></div></div>
   <div class="chips ${d.on ? '' : 'dis'}">${chips}</div>
-  <div class="hint">Každý týden: sauna se zapne sama tak, aby byla připravená v nastavený čas. ${hasOnce ? cab : ''}</div>
+  ${differ ? `<button class="lnk" data-act="dall"><ha-icon icon="mdi:content-copy"></ha-icon>Použít ${d.time} · ${esc(d.prog)} pro všechny zapnuté dny</button>` : ''}
+  <div class="hint">Každý týden: sauna se zapne sama tak, aby byla připravená v nastavený čas. ${cab}</div>
 </div>`;
-    return `
-${inCard ? `<button class="back" data-act="view" data-v="control"><ha-icon icon="mdi:chevron-left"></ha-icon>Zpět na saunu</button>` : ''}
-${seg}
-${tab === 'once' ? once : week}`;
   }
 
   /* ---------- service (subview) ---------- */
@@ -325,16 +368,32 @@ ${tab === 'once' ? once : week}`;
     else if (a === 'day') { this._sel = +b.dataset.i; this._sig = ''; this.hass = h; }
     else if (a === 'don') h.callService('switch', 'toggle', { entity_id: DE(DAYS[this._sel][0]).on });
     else if (a === 'dprog') h.callService('select', 'select_option', { entity_id: DE(DAYS[this._sel][0]).prog, option: b.dataset.v });
-    else if (a === 'pon') h.callService('switch', 'toggle', { entity_id: OP.on });   // armed from HA: a past time becomes the next one
+    else if (a === 'pon') {   // arming saves the time shown first (a suggestion may not be saved yet)
+      if (this.on(OP.on)) { h.callService('switch', 'turn_off', { entity_id: OP.on }); return; }
+      let d = this._opDraft(); if (d <= new Date()) d = this._opSoon();
+      const v = dtStr(d), go = () => h.callService('switch', 'turn_on', { entity_id: OP.on });
+      clearTimeout(this._pt); this._p[OP.at] = v;
+      const done = () => setTimeout(() => { delete this._p[OP.at]; this._sig = ''; this.hass = this._h; }, 1500);
+      const cur = new Date((this.s(OP.at) || '').replace(' ', 'T'));   // state is ISO (UTC), v is local: compare as times
+      if (isNaN(cur) || Math.abs(cur - d) > 30e3) h.callService('datetime', 'set_value', { entity_id: OP.at, datetime: v }).then(go).then(done);
+      else { go(); done(); }
+    }
     else if (a === 'pprog') h.callService('select', 'select_option', { entity_id: OP.prog, option: b.dataset.v });
-    else if (a === 'ptime') {   // ±15 min; a time that is already over becomes the same time tomorrow
-      const cur = this._p[OP.at] ?? this.s(OP.at), now = new Date();
-      let d = cur && cur !== 'unknown' ? new Date(cur.replace(' ', 'T')) : new Date(now.getTime() + 3 * 3600e3);
-      d = new Date(d.getTime() + +b.dataset.d * 60e3); d.setMinutes(Math.round(d.getMinutes() / 15) * 15, 0, 0);
-      while (d <= now) d = new Date(d.getTime() + 864e5);
-      while (d - now > 864e5 * 7) d = new Date(d.getTime() - 864e5);
-      const v = dtStr(d); this._p[OP.at] = v; this._sig = ''; this.hass = h;
-      clearTimeout(this._pt); this._pt = setTimeout(() => { h.callService('datetime', 'set_value', { entity_id: OP.at, datetime: v }); setTimeout(() => { delete this._p[OP.at]; this._sig = ''; this.hass = this._h; }, 1500); }, 500);
+    else if (a === 'pday') {   // same time on another day; a time already over today -> the earliest possible
+      const c = this._opDraft(), d = new Date(); d.setDate(d.getDate() + +b.dataset.k); d.setHours(c.getHours(), c.getMinutes(), 0, 0);
+      this._setOp(d <= new Date() ? this._opSoon() : d);
+    }
+    else if (a === 'ptime') {   // ±15 min within the next 7 days
+      const now = new Date(); let d = new Date(this._opDraft().getTime() + +b.dataset.d * 60e3);
+      d.setMinutes(Math.round(d.getMinutes() / 15) * 15, 0, 0);
+      if (d <= now) return;   // never in the past (the − button is disabled there anyway)
+      if (d - now <= 864e5 * 7) this._setOp(d);
+    }
+    else if (a === 'dall') {   // copy the chosen day's time + program to every other enabled day
+      const sd = this._dayInfo(this._sel);
+      DAYS.forEach((dd, i) => { if (i === this._sel) return; const x = this._dayInfo(i), e = DE(dd[0]); if (!x.on) return;
+        if (x.raw !== sd.raw) h.callService('time', 'set_value', { entity_id: e.time, time: sd.raw + ':00' });
+        if (x.prog !== sd.prog) h.callService('select', 'select_option', { entity_id: e.prog, option: sd.prog }); });
     }
     else if (a === 'dtime') {
       const e = DE(DAYS[this._sel][0]).time, cur = (this._p[e] ?? this.s(e) ?? '18:00').slice(0, 5).split(':').map(Number);
@@ -345,6 +404,19 @@ ${tab === 'once' ? once : week}`;
     }
   }
 }
+
+SaunaCard.prototype._input = function (e) {   // typed / picked time
+  const i = e.target; if (!i.matches('input.tin')) return;
+  const [H, M] = (i.value || '').split(':').map(Number); if (isNaN(H) || isNaN(M)) return;
+  if (i.dataset.k === 'op') { let d = new Date(this._opDraft()); d.setHours(H, M, 0, 0);
+    if (d <= new Date()) { d = this._opSoon(); i.value = `${pad(d.getHours())}:${pad(d.getMinutes())}`; }   // never in the past
+    const v = dtStr(d), h = this._h; this._p[OP.at] = v;   // no redraw while the field is open
+    clearTimeout(this._pt); this._pt = setTimeout(() => { h.callService('datetime', 'set_value', { entity_id: OP.at, datetime: v });
+      setTimeout(() => { delete this._p[OP.at]; this._sig = ''; this.hass = this._h; }, 1500); }, 600); }
+  else if (i.dataset.k === 'wk') { const en = DE(DAYS[this._sel][0]).time, v = `${pad(H)}:${pad(M)}`, h = this._h; this._p[en] = v;
+    clearTimeout(this._tt); this._tt = setTimeout(() => { h.callService('time', 'set_value', { entity_id: en, time: v + ':00' });
+      setTimeout(() => { delete this._p[en]; this._sig = ''; this.hass = this._h; }, 1500); }, 600); }
+};
 
 const CSS = `
 :host{--acc:${C.acc};--ok:${C.ok};--err:${C.err}}
@@ -390,6 +462,12 @@ button:disabled{opacity:.4;cursor:default}
 .sg.sel{background:color-mix(in srgb,var(--acc) 18%,var(--card-background-color));box-shadow:inset 0 0 0 1.5px var(--acc)}
 .sgt{font-weight:600;font-size:14px}.sgs{font-size:12px;color:${C.sec}}.sgs.son{color:var(--acc);font-weight:600}
 .ph{display:flex;align-items:center;gap:12px}.ph>div{flex:1}
+.tin{font:inherit;font-size:22px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:10px;padding:4px 8px;text-align:center;color-scheme:light dark;min-width:0;flex:1;max-width:170px;height:40px;box-sizing:border-box}
+.tin:focus{outline:2px solid var(--acc);outline-offset:1px}
+.days.pick .dt{font-size:12px;font-weight:400;color:${C.sec}}.days.pick .day.on .dn{color:var(--acc)}
+.sum{display:flex;gap:8px;align-items:flex-start;font-size:13px;line-height:1.35}.sum ha-icon{--mdc-icon-size:18px;flex:none;color:${C.sec}}
+.sum.warn ha-icon{color:${C.warn}}.sum.warn{color:${C.warn}}
+.lnk{display:flex;align-items:center;gap:6px;align-self:flex-start;background:none;padding:2px 0;font-size:13px;font-weight:600;color:var(--acc)}.lnk ha-icon{--mdc-icon-size:16px}
 .pt{font-size:16px;font-weight:600}.ps{font-size:13px;color:${C.sec}}
 .tog{width:46px;height:28px;border-radius:14px;background:var(--disabled-color,#777);position:relative;flex:none}
 .tog span{position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:left .2s}
