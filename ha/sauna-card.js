@@ -185,10 +185,17 @@ ${note}
     const chips = PROGS.map(p => `<button class="chip ${d.prog === p[0] ? 'sel' : ''}" data-act="dprog" data-v="${p[0]}">${p[0]}<span>${p[1]} °C</span></button>`).join('');
     const po = this.on(OP.on), pat = this._p[OP.at] ?? this.s(OP.at), pd = pat && pat !== 'unknown' ? new Date(pat.replace(' ', 'T')) : null;
     const pprog = this.s(OP.prog), pchips = PROGS.map(p => `<button class="chip ${pprog === p[0] ? 'sel' : ''}" data-act="pprog" data-v="${p[0]}">${p[0]}<span>${p[1]} °C</span></button>`).join('');
-    const once = !this.st(OP.on) ? '' : `
+    const hasOnce = !!this.st(OP.on), tab = hasOnce ? (this._ptab ?? (po && !wk ? 'once' : 'week')) : 'week';
+    const cab = `Plán z Home Assistant se spustí, jen když od poslední kontroly kabiny nikdo neotevřel dveře${this.st(E.remote) ? (this.on(E.remote) ? ' (teď splněno)' : ' (teď nesplněno – zkontrolujte kabinu)') : ''}.`;
+    const seg = !hasOnce ? '' : `
+<div class="seg">
+  <button class="sg ${tab === 'week' ? 'sel' : ''}" data-act="ptab" data-v="week"><span class="sgt">Týdenní plán</span><span class="sgs ${wk ? 'son' : ''}">${wk ? 'zapnutý' : 'vypnutý'}</span></button>
+  <button class="sg ${tab === 'once' ? 'sel' : ''}" data-act="ptab" data-v="once"><span class="sgt">Jednorázově</span><span class="sgs ${po ? 'son' : ''}">${po ? 'zapnuto' : 'vypnuto'}</span></button>
+</div>`;
+    const once = `
 <div class="ph">
-  <div><div class="pt">Jednorázově</div>
-  <div class="ps">${po && pd ? `Připraveno ${dayWord(pd)} v ${hm(pd)} · ${esc(pprog)}` : 'Vypnuto'}</div></div>
+  <div><div class="pt">${po ? 'Zapnuto' : 'Vypnuto'}</div>
+  <div class="ps">${po && pd ? `Sauna bude připravená ${dayWord(pd)} v ${hm(pd)} · ${esc(pprog)}` : 'Nastavte čas a program, pak plán zapněte'}</div></div>
   <button class="tog ${po ? 'ton' : ''}" data-act="pon" aria-label="Jednorázový plán"><span></span></button>
 </div>
 <div class="ed">
@@ -197,14 +204,12 @@ ${note}
       <button data-act="ptime" data-d="-15">−</button><span class="sv">${pd ? `${dayWord(pd)} ${hm(pd)}` : '–'}</span><button data-act="ptime" data-d="15">+</button></div></div>
   </div>
   <div class="chips">${pchips}</div>
-  <div class="hint">Plán z Home Assistant se spustí, jen když od poslední kontroly kabiny nikdo neotevřel dveře${this.st(E.remote) ? (this.on(E.remote) ? ' (teď splněno)' : ' (teď nesplněno – zkontrolujte kabinu)') : ''}.</div>
+  <div class="hint">Platí jen jednou – po spuštění se plán sám vypne. ${cab}</div>
 </div>`;
-    return `
-${inCard ? `<button class="back" data-act="view" data-v="control"><ha-icon icon="mdi:chevron-left"></ha-icon>Zpět na saunu</button>` : ''}
-${once}
+    const week = `
 <div class="ph">
-  <div><div class="pt">Týdenní plán</div>
-  <div class="ps">${wk ? (nx ? `Příště ${nx}` : 'Žádný den není zapnutý') : 'Vypnutý – sauna se podle plánu nezapne'}</div></div>
+  <div><div class="pt">${wk ? 'Zapnutý' : 'Vypnutý'}</div>
+  <div class="ps">${wk ? (nx ? `Příště ${nx}` : 'Žádný den není zapnutý') : 'Sauna se podle týdenního plánu nezapne'}</div></div>
   <button class="tog ${wk ? 'ton' : ''}" data-act="wk" aria-label="Týdenní plán"><span></span></button>
 </div>
 <div class="days ${wk ? '' : 'off'}">${cells}</div>
@@ -216,8 +221,12 @@ ${once}
       <button data-act="dtime" data-d="-15">−</button><span class="sv">${d.time || '–'}</span><button data-act="dtime" data-d="15">+</button></div></div>
   </div>
   <div class="chips ${d.on ? '' : 'dis'}">${chips}</div>
-  <div class="hint">Sauna se zapne sama tak, aby byla připravená v nastavený čas.</div>
+  <div class="hint">Každý týden: sauna se zapne sama tak, aby byla připravená v nastavený čas. ${hasOnce ? cab : ''}</div>
 </div>`;
+    return `
+${inCard ? `<button class="back" data-act="view" data-v="control"><ha-icon icon="mdi:chevron-left"></ha-icon>Zpět na saunu</button>` : ''}
+${seg}
+${tab === 'once' ? once : week}`;
   }
 
   /* ---------- service (subview) ---------- */
@@ -312,6 +321,7 @@ ${once}
       clearTimeout(this['_t' + e]); this['_t' + e] = setTimeout(() => { h.callService('number', 'set_value', { entity_id: e, value: v }); setTimeout(() => { delete this._p[e]; this._sig = ''; this.hass = this._h; }, 1500); }, 400);
     }
     else if (a === 'wk') h.callService('switch', 'toggle', { entity_id: E.wk });
+    else if (a === 'ptab') { this._ptab = b.dataset.v; this._sig = ''; this.hass = h; }
     else if (a === 'day') { this._sel = +b.dataset.i; this._sig = ''; this.hass = h; }
     else if (a === 'don') h.callService('switch', 'toggle', { entity_id: DE(DAYS[this._sel][0]).on });
     else if (a === 'dprog') h.callService('select', 'select_option', { entity_id: DE(DAYS[this._sel][0]).prog, option: b.dataset.v });
@@ -375,6 +385,10 @@ button:disabled{opacity:.4;cursor:default}
 .light.lon{background:color-mix(in srgb,#ffca28 28%,var(--card-background-color));box-shadow:inset 0 0 0 1.5px #ffca28}
 .light ha-icon{--mdc-icon-size:20px}
 .meta{flex:1;text-align:right;font-size:13px;color:${C.sec}}
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:4px;border-radius:14px;background:var(--secondary-background-color)}
+.sg{display:flex;flex-direction:column;align-items:center;gap:1px;padding:8px 6px;border-radius:10px;background:none}
+.sg.sel{background:color-mix(in srgb,var(--acc) 18%,var(--card-background-color));box-shadow:inset 0 0 0 1.5px var(--acc)}
+.sgt{font-weight:600;font-size:14px}.sgs{font-size:12px;color:${C.sec}}.sgs.son{color:var(--acc);font-weight:600}
 .ph{display:flex;align-items:center;gap:12px}.ph>div{flex:1}
 .pt{font-size:16px;font-weight:600}.ps{font-size:13px;color:${C.sec}}
 .tog{width:46px;height:28px;border-radius:14px;background:var(--disabled-color,#777);position:relative;flex:none}
