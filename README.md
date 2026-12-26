@@ -78,7 +78,7 @@ ZMPT101B, the three CTs and the display:
 
 ![Bench test](docs/images/photos/04-bench-test.jpg)
 
-The boards on their printed trays over the SA-M3. Photographed before the CTs and the cover were fitted. Board B in the
+The boards on their printed trays over the SA-M3. The three CTs sit hidden behind board A. Photographed before the cover was fitted. Board B in the
 photo is the hand-reworked prototype; [hardware/board-B.png](hardware/board-B.png) is a clean layout of the same final
 circuit.
 
