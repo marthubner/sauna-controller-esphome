@@ -1,6 +1,6 @@
 # Sauna controller: ESP32 replacement for an old SaunaTop panel (EDS SA-P4)
 
-Replaces the dead front panel of a ~20-year-old SaunaTop / Claret sauna control (EDS, Czech) with an ESP32-C6
+Replaces the original front panel of a ~20-year-old SaunaTop / Claret sauna control (EDS, Czech) with an ESP32-C6
 controller, a 7" touch display and Home Assistant control. The original power board with its relays, the cabin sensor
 and all mains wiring stay. The new controller plugs into the old ribbon and the old sensor cable.
 
@@ -64,7 +64,8 @@ sticker is blurred):
 
 ![SA-P4 in the lid](docs/images/photos/02-original-sa-p4-and-ribbon.jpg)
 
-Why this project exists: the SA-P4 showing `Err3`, its sensor error.
+The SA-P4 on the bench, showing `Err3` (sensor error) because the cabin sensor is unplugged. The old panel works; it
+is kept intact and can be plugged back in.
 
 ![SA-P4 showing Err3](docs/images/photos/03-original-sa-p4-err3.jpg)
 

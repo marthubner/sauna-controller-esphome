@@ -14,7 +14,7 @@ around 2003:
 - **Cabin sensor head EDS SA-C1-1** under the cabin ceiling: a Dallas DS1820 temperature sensor and a 128 °C thermal
   fuse, on a 6-wire cable with an RJ12 plug.
 
-The SA-P4 started showing `Err3` (sensor error). This project replaces only the SA-P4. The power board, its relays, the
+This project replaces only the SA-P4, which still works and is kept intact. The power board, its relays, the
 sensor head and all mains wiring stay as they were.
 
 ## What the new parts do
