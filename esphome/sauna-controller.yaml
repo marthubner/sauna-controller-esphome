@@ -513,6 +513,7 @@ switch:
     name: Sauna
     icon: mdi:fire
     lambda: return id(g_heat_req);
+    restore_mode: ALWAYS_OFF            # on purpose: every boot runs stop_all, a restart never resumes heating
     turn_on_action:
       - script.execute: {id: start_local, src: 2}
     turn_off_action:
@@ -544,6 +545,7 @@ switch:
     device_id: dev_once
     icon: mdi:calendar-star
     lambda: return id(g_plan_on);
+    restore_mode: DISABLED              # keep the saved plan; the default (ALWAYS_OFF) disarmed it at every boot
     turn_on_action:                     # from HA: a remote start, needs the cabin check (src 2); a past time = next one
       - script.execute: {id: plan_arm, src: 2, p: -1, minute: -1}
     turn_off_action:

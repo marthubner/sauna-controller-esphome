@@ -660,6 +660,7 @@ switch:
     icon: mdi:brightness-auto
     entity_category: config
     lambda: return id(g_auto_bri);
+    restore_mode: DISABLED                      # show the saved setting; the default (ALWAYS_OFF) ran turn_off_action at every boot
     turn_on_action:
       - lambda: 'id(g_auto_bri) = true;'           # the next light reading sets the level
       - script.execute: save_now
@@ -673,6 +674,7 @@ switch:
     icon: mdi:weather-night
     entity_category: config
     lambda: return id(g_night_on);
+    restore_mode: DISABLED                      # show the saved setting; the default (ALWAYS_OFF) ran turn_off_action at every boot
     turn_on_action:
       - lambda: 'id(g_night_on) = true;'
       - script.execute: save_now
