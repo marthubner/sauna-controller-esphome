@@ -90,13 +90,14 @@ class SaunaCard extends HTMLElement {
     const t = this.n(E.t), tg = this.n(E.tgt), len = this.n(E.len), left = this.n(E.left);
     // alert bar (one, most important first)
     let al = '';
-    if (!online) al = this._alert(C.err, 'mdi:lan-disconnect', 'Řídicí jednotka sauny je bez spojení');
+    // controller off (usually the sauna breaker): a plain note, not an alarm; controls wait until it is back
+    if (!online) al = `<div class="note"><ha-icon icon="mdi:power-plug-off-outline"></ha-icon><span>Řídicí jednotka sauny není připojená (nejspíš je vypnutý jistič sauny). Ovládání se vrátí, až se připojí.</span></div>`;
     else if (fault) al = this._alert(C.err, 'mdi:alert-octagon', `Porucha: ${esc(this.s(E.ftxt))}`,
       `<button class="ab" data-act="ack">Potvrdit</button>`);
     else if (on && door) al = this._alert(C.warn, 'mdi:door-open', 'Dveře jsou otevřené – topení se pozastaví, po 10 min sauna skončí');
     // state + when
     let dot = 'var(--disabled-text-color, #888)', word = 'Vypnuto', eta = '';
-    if (!online) { word = 'Bez spojení'; }
+    if (!online) { word = 'Nepřipojeno'; }
     else if (fault) { dot = C.err; word = 'Porucha'; }
     else if (on && door) { dot = C.warn; word = 'Pozastaveno'; }
     else if (on && ready) {
@@ -152,7 +153,7 @@ ${note}
   <span class="meta">${meta}</span>
 </div>
 <button class="row" data-act="view" data-v="plan"><ha-icon icon="mdi:calendar-week"></ha-icon>
-  <div class="rx"><div class="rt">Plán</div><div class="rs">${this._once() || (this.on(E.wk) ? (this._next() ? 'Týdenní · příště ' + this._next() : 'Týdenní · žádný den není zapnutý') : 'Vypnutý')}</div></div>
+  <div class="rx"><div class="rt">Plán</div><div class="rs">${this.s(E.wk) === 'unavailable' ? 'nedostupný, dokud se řídicí jednotka nepřipojí' : this._once() || (this.on(E.wk) ? (this._next() ? 'Týdenní · příště ' + this._next() : 'Týdenní · žádný den není zapnutý') : 'Vypnutý')}</div></div>
   <ha-icon class="chev" icon="mdi:chevron-right"></ha-icon></button>`;
   }
   _alert(c, ic, txt, btn = '') {
@@ -290,12 +291,17 @@ ${tab === 'once' ? this._planOnce(cab) : this._planWeek(hasOnce ? cab : '')}`;
     const ctl = S(E.online) === 'on', disp = S(SV.disp) === 'on', fuse = S(SV.fuse) === 'on', fault = this.on(E.fault), heat = this.on(E.heat);
     const remote = this.st(E.remote) ? this.on(E.remote) : null, v = N(SV.volt);
     const okc = C.ok, bad = C.err, mid = C.warn;
+    // offline = entities unavailable: show "–" / "nepřipojeno" in grey, never a stale "OK" or "vypnuto"
+    const up = e => { const x = this.s(e); return x !== undefined && x !== 'unavailable'; };
+    const ctlUp = up(E.sw), panUp = up(SV.bl);
     let h = `<div class="sh">Stav</div>`;
-    h += this._li(fault ? 'mdi:alert-octagon' : 'mdi:check-circle-outline', 'Porucha', fault ? esc(S(E.ftxt)) : 'žádná', fault ? `<button class="ab" style="--c:${bad}" data-act="ack">Potvrdit</button>` : 'OK', fault ? bad : okc, fault ? null : E.ftxt);
-    h += this._li('mdi:chip', 'Řídicí jednotka', 'relé, čidla, plán', ctl ? 'připojeno' : 'bez spojení', ctl ? okc : bad, E.online);
-    h += this._li('mdi:tablet', 'Panel u sauny', 'displej 7"', disp ? 'připojeno' : 'bez spojení', disp ? okc : bad, SV.disp);
-    h += this._li('mdi:fuse', 'Napájení relé', 'za tepelnou pojistkou', fuse ? 'v pořádku' : 'vypnuto', fuse ? okc : (this.on(E.sw) ? bad : mid), SV.fuse);
-    if (remote !== null) h += this._li('mdi:shield-lock-outline', 'Zapnutí z Home Assistant', this.on(E.door) ? 'nejdřív zavřete dveře' : 'po potvrzení kontroly kabiny', this.on(E.door) ? 'dveře otevřené' : 'povoleno', this.on(E.door) ? mid : okc, E.remote);
+    if (!ctlUp) h += this._li('mdi:chip', 'Řídicí jednotka', 'relé, čidla, plán', 'nepřipojeno', null, E.online);
+    else h += this._li(fault ? 'mdi:alert-octagon' : 'mdi:check-circle-outline', 'Porucha', fault ? esc(S(E.ftxt)) : 'žádná', fault ? `<button class="ab" style="--c:${bad}" data-act="ack">Potvrdit</button>` : 'OK', fault ? bad : okc, fault ? null : E.ftxt);
+    if (ctlUp) h += this._li('mdi:chip', 'Řídicí jednotka', 'relé, čidla, plán', ctl ? 'připojeno' : 'bez spojení', ctl ? okc : bad, E.online);
+    // panel: red only when the controller is up and cannot reach it; both off together = sauna power off
+    h += this._li('mdi:tablet', 'Panel u sauny', 'displej 7"', panUp || disp ? 'připojeno' : 'nepřipojeno', panUp || disp ? okc : (ctlUp ? bad : null), SV.disp);
+    if (ctlUp) h += this._li('mdi:fuse', 'Napájení relé', 'za tepelnou pojistkou', fuse ? 'v pořádku' : 'vypnuto', fuse ? okc : (this.on(E.sw) ? bad : mid), SV.fuse);
+    if (ctlUp && remote !== null) h += this._li('mdi:shield-lock-outline', 'Zapnutí z Home Assistant', this.on(E.door) ? 'nejdřív zavřete dveře' : 'po potvrzení kontroly kabiny', this.on(E.door) ? 'dveře otevřené' : 'povoleno', this.on(E.door) ? mid : okc, E.remote);
     h += this._li('mdi:sine-wave', 'Napětí sítě', 'L1, norma 207–253 V', isNaN(v) ? '–' : `${Math.round(v)} V`, isNaN(v) ? null : (v < 207 || v > 253 ? mid : okc), SV.volt);
     // phases: while heating each should carry ~8,3 A (6 kW / 3 / 245 V)
     const ph = [['L1', SV.i1], ['L2', SV.i2], ['L3', SV.i3]].map(([n, e]) => { const a = N(e); const low = heat && !(a > 2);
@@ -308,19 +314,22 @@ ${tab === 'once' ? this._planOnce(cab) : this._planWeek(hasOnce ? cab : '')}`;
       h += this._li('mdi:timer-sand', 'Poslední nahřátí', 'od zapnutí do „připraveno“', isNaN(up) ? '–' : dur(Math.round(up)), null, SV.sup);
       h += this._li('mdi:thermometer-high', 'Nejvyšší teplota', '', isNaN(mx) ? '–' : `${Math.round(mx)} °C`, null, SV.smax);
     }
-    h += `<div class="sh">Fáze topení ${heat ? '· topí' : '· netopí'}</div><div class="ph3">${ph}</div>`;
+    h += `<div class="sh">Fáze topení ${!ctlUp ? '' : heat ? '· topí' : '· netopí'}</div><div class="ph3">${ph}</div>`;
     h += `<div class="ls" style="font-size:12px;color:${C.sec}">Při topení má každá fáze kolem 8 A. Fáze pod 2 A po dobu 30 s = porucha „výpadek fáze“.</div>`;
     // panel
     const bl = this.st(SV.bl), blv = bl?.state === 'on' ? Math.round((bl.attributes?.brightness ?? 0) / 2.55) + ' %' : 'zhasnuto';
     const lx = N(SV.lux), px = N(SV.prox), tp = N(SV.ptemp), hu = N(SV.phum);
     h += `<div class="sh">Panel u sauny</div>`;
+    if (!panUp) h += `<div class="ls" style="font-size:13px;color:${C.sec}">Panel není připojený. Údaje a nastavení panelu se ukážou, až se připojí.</div>`;
+    else {
     h += this._li('mdi:brightness-6', 'Podsvícení', this.on(SV.abri) ? 'podle světla v místnosti' : 'ručně nastavený jas', blv, null, SV.bl);
     h += this._li('mdi:white-balance-sunny', 'Světlo v místnosti', '', isNaN(lx) ? '–' : `${Math.round(lx)} lx`, null, SV.lux);
     const pxm = N(SV.pxm), pxs = isNaN(pxm) ? '' : pxm > 0 ? `probudí panel pod ${pxm.toLocaleString('cs-CZ')} m` : 'probouzení vypnuté';
     h += this._li('mdi:account-arrow-right', 'Přiblížení', pxs, isNaN(px) ? 'nikdo' : `${f1(px)} m`, null, SV.prox);
     h += this._li('mdi:home-thermometer', 'Místnost u panelu', '', `${f1(tp)} °C · ${isNaN(hu) ? '–' : Math.round(hu)} %`, null, SV.ptemp);
     // panel settings (same as Nastavení on the panel); a tap opens the HA dialog to change one
-    if (this.st(SV.theme)) {
+    }
+    if (panUp && this.st(SV.theme)) {
       const tt = e => (S(e) || '').slice(0, 5).replace(/^0/, ''), ab = this.on(SV.abri);
       h += `<div class="sh">Nastavení panelu</div>`;
       h += this._li('mdi:theme-light-dark', 'Vzhled', 'automaticky = tmavý po západu slunce', esc(S(SV.theme) ?? '–'), null, SV.theme);
@@ -334,7 +343,7 @@ ${tab === 'once' ? this._planOnce(cab) : this._planWeek(hasOnce ? cab : '')}`;
         <button class="btn" data-act="press" data-e="${SV.swake}"><ha-icon icon="mdi:monitor"></ha-icon>Probudit</button>
         <button class="btn" data-act="restart-panel"><ha-icon icon="mdi:restart"></ha-icon>Restartovat panel</button></div>`;
     }
-    h += `<div class="acts"><button class="btn" data-act="restart"><ha-icon icon="mdi:restart"></ha-icon>Restartovat řídicí jednotku</button></div>`;
+    if (ctlUp) h += `<div class="acts"><button class="btn" data-act="restart"><ha-icon icon="mdi:restart"></ha-icon>Restartovat řídicí jednotku</button></div>`;
     return h;
   }
 
