@@ -79,7 +79,7 @@ no screen on the panel. Defaults are the values the firmware used before they be
 
 | Entity | Default | Notes |
 |---|---|---|
-| `select.sauna_display_theme` | Světlý | Světlý, Tmavý, Automaticky (dark while the sun is down, from `sun.sun`) |
+| `select.sauna_display_theme` | Světlý | Světlý, Tmavý, Automaticky (dark while the sun is down: sun position computed on the panel from its location in `secrets.yaml`, no HA needed) |
 | `switch.sauna_display_auto_brightness` | off | brightness follows the room light |
 | `number.sauna_display_brightness` | 100 % | fixed brightness; setting it turns automatic brightness off |
 | `switch.sauna_display_night_screen_off` | on | screen off at night (not while the sauna is on or there is a fault) |
@@ -90,3 +90,23 @@ no screen on the panel. Defaults are the values the firmware used before they be
 | `number.sauna_display_home_timeout` | 300 s | back to the home page after this long |
 | `number.sauna_display_night_blank_delay` | 60 s | at night: screen off again this long after a tap |
 | `number.sauna_display_auto_brightness_dark_lux` / `_plne_nad` / `_minimum` | 5 lx / 300 lx / 10 % | automatic brightness: minimum below the first, 100 % above the second |
+
+## House entities the panel reads (water alarm)
+
+| Entity | Used for |
+|---|---|
+| `sensor.water_leak_rooms` | Template helper: rooms of every leak (moisture) sensor that reports water, comma separated, empty when dry. Picks up new sensors on its own. A newly wet room opens the panel's full-screen water alarm. |
+| `switch.uzaver_vody` | Main water valve (on = open). When the house automation shuts it, the alarm says so; with no leak it shows "Voda je uzavřená". |
+
+Template of the helper (Settings → Helpers → Template → Sensor):
+
+```jinja
+{% set ns = namespace(r=[]) %}
+{% for s in states.binary_sensor | selectattr('attributes.device_class', 'defined')
+     | selectattr('attributes.device_class', 'eq', 'moisture') | selectattr('state', 'eq', 'on') %}
+  {% set ns.r = ns.r + [(area_name(s.entity_id) or s.name) | replace(' - ', ' ')] %}
+{% endfor %}
+{{ ns.r | unique | sort | join(', ') }}
+```
+
+Both entity IDs are substitutions in `packages/sauna-core.yaml` (`ha_leak_rooms`, `ha_water_valve`).

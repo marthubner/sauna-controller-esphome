@@ -65,6 +65,9 @@ substitutions:
   s_bodyb: "24"
   w_tab: "600"
   display_model: ESP32-8048S070
+  # location for the sun position (auto theme): your house, 2 decimals are plenty (secrets.yaml: sun_latitude / sun_longitude)
+  sun_lat: !secret sun_latitude
+  sun_lon: !secret sun_longitude
   api_key: !secret api_encryption_key_display
 
 packages:

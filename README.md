@@ -127,9 +127,10 @@ Teplota = target temperature, Po nahřátí = session length once ready, Světlo
    the template, solder the boards from the build sheets. Check every board with a meter before power.
 3. Check the cabin sensor's wire colours against the RJ12 table in the wiring doc. Make a new 16-wire ribbon with an IDC
    plug at each end.
-4. Copy `esphome/secrets.yaml.example` to `secrets.yaml` and fill it in. Flash `sauna-controller.yaml` to the ESP32-C6
-   and `sauna-display-7.yaml` to the display over USB; later updates go over WiFi. In `packages/sauna-core.yaml`,
-   replace the house-specific entity IDs (weather, leak sensors) with yours or delete them.
+4. Copy `esphome/secrets.yaml.example` to `secrets.yaml` and fill it in (including the panel's location for the
+   automatic light/dark theme). Flash `sauna-controller.yaml` to the ESP32-C6 and `sauna-display-7.yaml` to the display
+   over USB; later updates go over WiFi. In `packages/sauna-core.yaml`, replace the house-specific entity IDs (weather,
+   the water-leak text sensor and the main water valve, see `docs/ha-entities.md`) with yours or delete them.
 5. Bench test without mains: 5 V into board A, the display connects, the watchdog gate on board B reads ~3 V.
 6. Install, then have an electrician check the mains side. First power-up with the heater breaker off: the panel's
    service page clicks each relay for 5 s. Then heat and calibrate voltage and current against a meter

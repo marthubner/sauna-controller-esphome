@@ -5,7 +5,8 @@
 # The controller (ESP32-C6) owns the sauna: temperature, heating, timer, power, door, all safety. The display only
 # shows its state and sends what the user changed (UART link, see packet_transport). No simulation: without the
 # controller the panel says so and the sauna controls do nothing.
-#  - Home Assistant data: outdoor weather and the house's water-leak sensors (entity IDs below: change them for your house).
+#  - Home Assistant data: outdoor weather, the rooms where a leak sensor reports water and the water shut-off valve
+#    (entity IDs in the substitutions below: change them for your house).
 #  - Wi-Fi: no credentials in the firmware. After flashing, connect via the hotspot
 #    "Sauna Display Setup" (captive portal) or web.esphome.io -> Connect -> Configure Wi-Fi.
 #
@@ -14,6 +15,9 @@
 
 # Typography defaults (IPS 5"). The 7" TN board overrides them with heavier/larger secondary text.
 substitutions:
+  # Home Assistant entities of the house (override them in the device file)
+  ha_leak_rooms: sensor.water_leak_rooms    # text: rooms of all wet leak sensors, comma separated, empty = dry (HA template helper)
+  ha_water_valve: switch.uzaver_vody        # main water valve: on = open, off = shut (closed by the house automation on a leak)
   w_cap: "600"
   s_cap: "14"
   w_body: "400"
@@ -95,6 +99,14 @@ time:
   - platform: sntp
     id: sntp_time
     timezone: Europe/Prague
+
+# sun position computed on the panel (auto theme), no HA needed: location from the device file (sun_lat / sun_lon).
+# Both clocks set the same system time, so either time_id gives the same result.
+sun:
+  id: sun_pos
+  time_id: sntp_time
+  latitude: ${sun_lat}
+  longitude: ${sun_lon}
 
 # ------------------------------------------------------------------ hardware
 # ---- link to the controller (P4/P5 header: IO17 TX, IO18 RX, 115200 Bd, packet_transport; must match the controller)
@@ -287,8 +299,10 @@ globals:
   - {id: g_sht_ms, type: uint32_t, initial_value: "0"}    # last SHT40 reading
   - {id: g_room_h, type: float, initial_value: "NAN"}
   - {id: g_lux, type: float, initial_value: "NAN"}
-  - {id: g_theme, type: int, initial_value: "0", restore_value: true}    # 0 light · 1 dark · 2 auto (dark while the sun is down, from HA sun.sun)
+  - {id: g_theme, type: int, initial_value: "0", restore_value: true}    # 0 light · 1 dark · 2 auto (dark while the sun is down, computed on the panel: sun_el)
   - {id: g_dark_auto, type: bool, initial_value: "false", restore_value: true}   # what auto decided (kept: no light flash at boot)
+  - {id: g_leak_rooms, type: std::string, initial_value: '""'}   # rooms with water (from HA), empty = dry
+  - {id: g_water_shut, type: bool, initial_value: "false"}       # main water valve reported shut by HA
   - {id: g_auto_bri, type: bool, initial_value: "false", restore_value: true}   # brightness follows the room light
   - {id: g_night_on, type: bool, restore_value: true, initial_value: "true"}    # backlight off at night (tap wakes it for cfg_night_s)
   - {id: g_night_from, type: int, restore_value: true, initial_value: "0"}      # minute of day
@@ -404,7 +418,7 @@ sensor:
       on_raw_value:
         then:
           - lambda: |-
-              id(g_lux) = x;                                        // (the auto theme follows the sun now: ha_sun_el)
+              id(g_lux) = x;                                        // (the auto theme follows the sun: sun_el)
               if (!id(g_auto_bri) || std::isnan(x)) return;
               // asymmetric (2026-12-25): brighter FAST (light switched on: ~1 s), darker SLOW (room light averaged over
               // 8 s, in log space, + 2 s hold) - a lamp going off or a shadow must not dim it at once
@@ -436,16 +450,17 @@ sensor:
               call.set_transition_length(brighter ? 300 : 2000);   // up quick, down as a slow fade
               call.perform();
   # auto theme (Vzhled: Automaticky) follows the sun, not the room light (2026-12-25): dark below -3° elevation
-  # (after sunset, in civil dusk), light again above -1°. Last decision is kept (g_dark_auto restored) while HA is away.
-  - platform: homeassistant
-    id: ha_sun_el
-    entity_id: sun.sun
-    attribute: elevation
+  # (after sunset, in civil dusk), light again above -1°. Computed on the panel (sun:), so it works without HA;
+  # until the clock is set (just after boot, no network) the last decision is kept (g_dark_auto restored).
+  - platform: sun
+    id: sun_el
+    type: elevation
+    update_interval: 60s
     internal: true
     on_value:
       then:
         - lambda: |-
-            if (std::isnan(x)) return;
+            if (std::isnan(x) || !id(sntp_time).now().is_valid()) return;
             const bool want = id(g_dark_auto) ? x < -1.0f : x < -3.0f;
             if (want == id(g_dark_auto)) return;
             id(g_dark_auto) = want;
@@ -569,10 +584,6 @@ binary_sensor:
   - {platform: packet_transport, id: c_wkon, provider: sauna-controller, remote_id: b_wk_on, internal: true, on_state: {then: [lambda: 'if (id(g_ctl) && !id(g_req_ms) && id(g_wk_on) == id(g_sh_wk_on)) { id(g_wk_on) = x; id(g_sh_wk_on) = x; }']}}
   - {platform: packet_transport, id: c_fuse, provider: sauna-controller, remote_id: b_fuse, internal: true}   # relay supply after the thermal fuse
   - {platform: packet_transport, id: c_light, provider: sauna-controller, remote_id: b_light, internal: true, on_state: {then: [lambda: 'if (id(g_ctl) && !id(g_req_ms) && id(g_light) == id(g_sh_light)) { id(g_light) = x; id(g_sh_light) = x; }']}}
-  - {platform: homeassistant, id: ha_leak1, entity_id: binary_sensor.water_leak_1_kotel_water_leak, on_press: {then: [script.execute: {id: leak_alarm, msg: "Únik vody u kotle!"}]}}
-  - {platform: homeassistant, id: ha_leak3, entity_id: binary_sensor.water_leak_3_pradelna_water_leak, on_press: {then: [script.execute: {id: leak_alarm, msg: "Únik vody u pračky!"}]}}
-  - {platform: homeassistant, id: ha_leak6, entity_id: binary_sensor.water_leak_6_umyvadlo_sauna_water_leak, on_press: {then: [script.execute: {id: leak_alarm, msg: "Únik vody u umyvadla!"}]}}
-  - {platform: homeassistant, id: ha_leak_m, entity_id: binary_sensor.unik_vody, on_press: {then: [script.execute: {id: leak_alarm, msg: "Vodoměr hlásí únik vody!"}]}}
 
 script:
   # take over the controller's real state for everything the panel shows or lets the user set
@@ -725,4 +736,36 @@ button:
   - {platform: restart, name: Restart, entity_category: diagnostic}
 
 text_sensor:
+  # water: the alarm opens when a new room gets wet or the valve gets shut; while open it follows both live.
+  # HA re-sends the same values on every reconnect: only a change raises the alarm again.
+  - platform: homeassistant
+    id: ha_leak_rooms
+    entity_id: ${ha_leak_rooms}
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            const std::string r = (x == "unknown" || x == "unavailable") ? std::string() : x;
+            if (r == id(g_leak_rooms)) return;
+            bool worse = false;                                     // a room that was not wet before
+            for (size_t a = 0; a < r.size() && !worse;) {
+              size_t e = r.find(", ", a); if (e == std::string::npos) e = r.size();
+              if (id(g_leak_rooms).find(r.substr(a, e - a)) == std::string::npos) worse = true;
+              a = e + 2;
+            }
+            id(g_leak_rooms) = r;
+            id(leak_refresh).execute();
+            if (worse) id(leak_alarm).execute();
+  - platform: homeassistant
+    id: ha_water_valve
+    entity_id: ${ha_water_valve}
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            const bool shut = x == "off";
+            if (shut == id(g_water_shut)) return;
+            id(g_water_shut) = shut;
+            id(leak_refresh).execute();
+            if (shut) id(leak_alarm).execute();
   - {platform: version, name: Verze firmwaru, hide_timestamp: false, entity_category: diagnostic}

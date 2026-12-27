@@ -258,9 +258,9 @@ script:
           const bool ackable = ctl && (f == 1 || f == 3 || f == 4 || f == 6);
           const char *ml; uint32_t mbg, mfg;
           if (!ctl)          { ml = "Zapnout"; mbg = ${c_s1}; mfg = ${c_t4}; }
-          else if (ackable)  { ml = "Potvrdit\nporuchu";   /* two lines: one does not fit 280 px at 34 px */ mbg = ${c_err}; mfg = 0xFFFFFF; }
+          else if (ackable)  { ml = "Potvrdit\nporuchu";   /* two lines: one does not fit 280 px at 34 px */ mbg = ${c_err}; mfg = 0xFEFEFE; }   // 0xFEFEFE: stays white in dark mode (0xFFFFFF is c_bg and would be mapped to black)
           else if (f > 0)    { ml = "Porucha"; mbg = ${c_s1}; mfg = ${c_err}; }
-          else if (on)       { ml = "Vypnout"; mbg = ${c_err}; mfg = 0xFFFFFF; }   // red: switches the sauna off (2026-12-26)
+          else if (on)       { ml = "Vypnout"; mbg = ${c_err}; mfg = 0xFEFEFE; }   // red: switches the sauna off (2026-12-26)
           else               { ml = "Zapnout"; mbg = ${c_acc}; mfg = ${c_on_acc}; }
           bg(id(btn_main), mbg); fg(id(main_lbl), mfg); text(id(main_lbl), ml);
           // ---- steppers
@@ -362,7 +362,7 @@ script:
             for (int i = 0; i < 3; i++) {
               const bool sel = id(g_theme) == tv[i];
               bg(tb_[i], sel ? ${c_acc} : ${c_s2});
-              fg(tl_[i], sel ? ${c_on_acc} : (i == 0 && std::isnan(id(g_lux)) ? ${c_t3} : ${c_t1}));
+              fg(tl_[i], sel ? ${c_on_acc} : (i == 0 && !id(sntp_time).now().is_valid() ? ${c_t3} : ${c_t1}));   // auto theme needs the clock (sun computed on the panel)
             } }
           { static const char *BN[4] = {"automaticky", "nízký", "střední", "plný"}, *TN[3] = {"světlý", "tmavý", "automaticky"};
             int bi = 0; if (!id(g_auto_bri)) for (int i = 1; i < 4; i++) if (id(g_bright) == lv[i]) bi = i;
@@ -624,7 +624,8 @@ script:
           // outdoors (controller: HA weather) + HA min / max helpers
           if (std::isnan(id(g_out))) text(id(ip_h2), "bez údajů"); else { snprintf(b, sizeof b, "%.1f °C", id(g_out)); comma(b); text(id(ip_h2), b); }
           if (!std::isnan(id(ha_omin).state) && !std::isnan(id(ha_omax).state)) {
-            snprintf(b, sizeof b, "min %.1f · max %.1f °C", id(ha_omin).state, id(ha_omax).state);   // HA record helpers, not today only comma(b); text(id(ip_s2), b);
+            // HA record helpers, not today only
+            snprintf(b, sizeof b, "min %.1f · max %.1f °C", id(ha_omin).state, id(ha_omax).state); comma(b); text(id(ip_s2), b);
           } else text(id(ip_s2), "");
 
   - id: idle_enter                      # idle screen (+ dimmed to cfg_idle_pct): cfg_idle_s without touch, or a tap on the header clock
@@ -694,6 +695,8 @@ script:
             row(1, "Místnost", std::isnan(id(g_room_t)) ? "–" : (snprintf(b, sizeof b, "%.1f °C", id(g_room_t)), comma(b), b), T1);
             row(1, "Vlhkost", std::isnan(id(g_room_h)) ? "–" : (snprintf(b, sizeof b, "%.0f %%", id(g_room_h)), b), T1);
             row(1, "Venku (HA)", std::isnan(id(g_out)) ? "–" : (snprintf(b, sizeof b, "%.1f °C", id(g_out)), comma(b), b), T1);
+            if (id(sntp_time).now().is_valid()) { snprintf(b, sizeof b, "%+.1f°", id(sun_pos).elevation()); comma(b); row(1, "Výška slunce", b, T1); }
+            else row(1, "Výška slunce", "–", T1);   // dark below -3°, light again above -1° (auto theme)
             row(2, "Světlo", std::isnan(id(g_lux)) ? "–" : (snprintf(b, sizeof b, "%.0f lx", id(g_lux)), comma(b), b), std::isnan(id(g_lux)) ? WR : T1);
             row(2, "Přiblížení", std::isnan(id(prox).state) ? "nic" : (snprintf(b, sizeof b, "%.0f mm", id(prox).state * 1000), b), T1);
             snprintf(b, sizeof b, "%d", id(g_vl_rst)); row(2, "VL53 restarty", b, id(g_vl_rst) ? WR : OK);
@@ -702,6 +705,11 @@ script:
             row(2, "Dotyk", b, T1);
             { static const char *TH[3] = {"světlý", "tmavý", "auto"}; const int th = std::max(0, std::min(2, id(g_theme)));
               snprintf(b, sizeof b, "%s%s", TH[th], th == 2 ? (id(g_dark_auto) ? " · tmavý" : " · světlý") : ""); row(2, "Vzhled", b, T1); }
+            {                                            // sun computed on the panel (auto theme): today's sunrise - sunset
+              auto up = id(sun_pos).sunrise(-0.833), dn = id(sun_pos).sunset(-0.833);
+              if (!id(sntp_time).now().is_valid()) row(2, "Slunce", "bez času", WR);
+              else if (up.has_value() && dn.has_value()) { snprintf(b, sizeof b, "%d:%02d–%d:%02d", up->hour, up->minute, dn->hour, dn->minute); row(2, "Slunce", b, T1); }
+              else row(2, "Slunce", "–", T1); }
             { float br = 0; id(backlight).current_values_as_brightness(&br); const bool lit = id(backlight).current_values.is_on();
               if (lit) snprintf(b, sizeof b, "%s · %.0f %%", id(g_auto_bri) ? "auto" : "ruční", br * 100); else snprintf(b, sizeof b, "%s · vyp.", id(g_auto_bri) ? "auto" : "ruční"); row(2, "Jas", b, lit ? T1 : OF); }
           } else if (sub == 1) {
@@ -763,7 +771,7 @@ script:
             snprintf(b, sizeof b, "%.1f s", id(g_rx_gap) / 1000.0f); comma(b); row(2, "Max mezera", b, id(g_rx_gap) > 5000 ? WR : T1);
             snprintf(b, sizeof b, "#%d", id(g_req_seq)); row(2, "Požadavky", b, T1);
             if (id(g_req_ms)) { snprintf(b, sizeof b, "ano · %.1f s", (millis() - id(g_req_ms)) / 1000.0f); comma(b); row(2, "Čeká", b, WR); } else row(2, "Čeká", "nic", T1);
-            row(2, "Rychlost", "9 600 Bd", T1);
+            snprintf(b, sizeof b, "%u Bd", (unsigned) id(uart_ctl).get_baud_rate()); row(2, "Rychlost", b, T1);
             if (F(id(c_ev).state)) { snprintf(b, sizeof b, "#%d", (int) id(c_ev).state >> 16); row(2, "Události ŘJ", b, T1); } else row(2, "Události ŘJ", "–", T1);
           }
           for (int c = 0; c < 3; c++) for (int r = rr[c]; r < 8; r++) { text(K[c][r], ""); text(V[c][r], ""); }
@@ -813,18 +821,33 @@ script:
       - delay: 1s
       - script.execute: {id: screen_off, why: 1}
 
-  - id: leak_alarm                      # water leak: stays until acknowledged, wakes the screen
-    parameters: {msg: std::string}
+  - id: leak_alarm                      # water leak / water shut off: stays until acknowledged, wakes the screen
     then:
       - if:
           condition: {lambda: 'return id(g_scr_off) != 0;'}
           then: [script.execute: screen_wake]
       - lvgl.widget.hide: idle_screen
-      - lambda: |-
-          id(g_dlg) = 3;
-          lv_label_set_text(id(leak_t), msg.c_str());
+      - lambda: 'id(g_dlg) = 3;'
+      - script.execute: leak_refresh
       - lvgl.widget.show: leak
       - light.turn_on: {id: backlight, brightness: 1.0}
+
+  - id: leak_refresh                    # texts of the water alarm from the HA leak rooms + valve state (live while open)
+    then:
+      - lambda: |-
+          const std::string &r = id(g_leak_rooms); const bool shut = id(g_water_shut), wet = !r.empty();
+          std::string t, m, s;
+          if (wet) {
+            t = "Únik vody"; m = r;
+            s = shut ? "Přívod vody byl automaticky uzavřen. Zkontrolujte místo úniku." : "Zkontrolujte místo úniku a zavřete vodu.";
+          } else if (shut) {
+            t = "Voda je uzavřená"; m = "Žádné čidlo teď únik nehlásí.";
+            s = "Přívod vody se otevírá v Home Assistantu (Uzávěr vody).";
+          } else {
+            t = "Voda je v pořádku"; m = "";
+            s = "Čidla úniku jsou suchá a přívod vody je otevřený.";
+          }
+          lv_label_set_text(id(leak_t), t.c_str()); lv_label_set_text(id(leak_r), m.c_str()); lv_label_set_text(id(leak_s), s.c_str());
 
   - id: go_home
     then:
@@ -1519,13 +1542,14 @@ lvgl:
           scrollable: false
           widgets:
             - label: {align: TOP_MID, y: 48, text: "\U000F0026", text_font: i_alert, text_color: "${c_on_acc}"}
-            - label: {id: leak_t, align: TOP_MID, y: 162, width: 780, text_align: CENTER, long_mode: WRAP, text: "", text_font: f_alert, text_color: "${c_on_acc}"}
-            - label: {align: TOP_MID, y: 250, text: "Zkontrolujte místo úniku a zavřete vodu.", text_font: f_h2, text_color: "${c_on_acc}"}
+            - label: {id: leak_t, align: TOP_MID, y: 146, width: 780, text_align: CENTER, long_mode: DOT, text: "", text_font: f_alert, text_color: "${c_on_acc}"}
+            - label: {id: leak_r, align: TOP_MID, y: 218, width: 760, text_align: CENTER, long_mode: WRAP, text: "", text_font: f_h2, text_color: "${c_on_acc}"}   # rooms, up to 2 lines
+            - label: {id: leak_s, align: TOP_MID, y: 296, width: 760, text_align: CENTER, long_mode: WRAP, text: "", text_font: f_bodyb, text_color: "${c_on_acc}"}
             - button:
                 x: 220
-                y: 346
+                y: 370
                 width: 360
-                height: 88
+                height: 84
                 radius: 14
                 bg_color: "${c_on_acc}"
                 widgets:
@@ -3022,7 +3046,7 @@ lvgl:
                     - label: {id: th0_l, align: CENTER, text: "Automaticky", text_font: f_bodyb}
                   on_click:
                     - lambda: |-
-                        if (std::isnan(id(ha_sun_el).state)) { id(show_banner).execute(std::string("Automatický vzhled: chybí poloha slunce z HA"), ${c_t3}); return; }
+                        if (!id(sntp_time).now().is_valid()) { id(show_banner).execute(std::string("Automatický vzhled: hodiny ještě nejsou nastavené"), ${c_t3}); return; }
                         id(g_theme) = 2;
                     - script.execute: save_now
                     - script.execute: theme_apply
