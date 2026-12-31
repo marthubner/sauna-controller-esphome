@@ -318,15 +318,15 @@ ${tab === 'once' ? this._planOnce(cab) : this._planWeek(hasOnce ? cab : '')}`;
     h += `<div class="ls" style="font-size:12px;color:${C.sec}">Při topení má každá fáze kolem 8 A. Fáze pod 2 A po dobu 30 s = porucha „výpadek fáze“.</div>`;
     // panel
     const bl = this.st(SV.bl), blv = bl?.state === 'on' ? Math.round((bl.attributes?.brightness ?? 0) / 2.55) + ' %' : 'zhasnuto';
-    const lx = N(SV.lux), px = N(SV.prox), tp = N(SV.ptemp), hu = N(SV.phum);
+    const lx = N(SV.lux), px = N(SV.prox), tp = N(SV.ptemp), hu = N(SV.phum), pxm = N(SV.pxm);   // pxm also used in panel settings below
     h += `<div class="sh">Panel u sauny</div>`;
     if (!panUp) h += `<div class="ls" style="font-size:13px;color:${C.sec}">Panel není připojený. Údaje a nastavení panelu se ukážou, až se připojí.</div>`;
     else {
     h += this._li('mdi:brightness-6', 'Podsvícení', this.on(SV.abri) ? 'podle světla v místnosti' : 'ručně nastavený jas', blv, null, SV.bl);
     h += this._li('mdi:white-balance-sunny', 'Světlo v místnosti', '', isNaN(lx) ? '–' : `${Math.round(lx)} lx`, null, SV.lux);
-    const pxm = N(SV.pxm), pxs = isNaN(pxm) ? '' : pxm > 0 ? `probudí panel pod ${pxm.toLocaleString('cs-CZ')} m` : 'probouzení vypnuté';
+    const pxs = isNaN(pxm) ? '' : pxm > 0 ? `probudí panel pod ${pxm.toLocaleString('cs-CZ')} m` : 'probouzení vypnuté';
     h += this._li('mdi:account-arrow-right', 'Přiblížení', pxs, isNaN(px) ? 'nikdo' : `${f1(px)} m`, null, SV.prox);
-    h += this._li('mdi:home-thermometer', 'Místnost u panelu', '', `${f1(tp)} °C · ${isNaN(hu) ? '–' : Math.round(hu)} %`, null, SV.ptemp);
+    h += this._li('mdi:home-thermometer', 'Čidlo v panelu', 'v krytu čte víc; panel ukazuje teploměr v místnosti', `${f1(tp)} °C · ${isNaN(hu) ? '–' : Math.round(hu)} %`, null, SV.ptemp);
     // panel settings (same as Nastavení on the panel); a tap opens the HA dialog to change one
     }
     if (panUp && this.st(SV.theme)) {
@@ -335,7 +335,7 @@ ${tab === 'once' ? this._planOnce(cab) : this._planWeek(hasOnce ? cab : '')}`;
       h += this._li('mdi:theme-light-dark', 'Vzhled', 'automaticky = tmavý po západu slunce', esc(S(SV.theme) ?? '–'), null, SV.theme);
       h += this._li('mdi:brightness-auto', 'Automatický jas', '', ab ? 'zapnuto' : 'vypnuto', null, SV.abri);
       if (!ab) h += this._li('mdi:brightness-6', 'Jas', '', isNaN(N(SV.bri)) ? '–' : `${Math.round(N(SV.bri))} %`, null, SV.bri);
-      h += this._li('mdi:weather-night', 'Noční vypnutí obrazovky', this.on(SV.night) ? 'dotyk ji na chvíli probudí' : '', this.on(SV.night) ? `${tt(SV.nfrom)} – ${tt(SV.nto)}` : 'vypnuto', null, SV.night);
+      h += this._li('mdi:weather-night', 'Noční vypnutí obrazovky', this.on(SV.night) ? 'dotyk ji na chvíli probudí' : '', this.on(SV.night) ? 'zapnuto' : 'vypnuto', null, SV.night);   // times: own rows below (each opens its own setting)
       if (this.on(SV.night)) { h += this._li('mdi:weather-night', 'Noc od', '', tt(SV.nfrom) || '–', null, SV.nfrom); h += this._li('mdi:weather-sunny', 'Noc do', '', tt(SV.nto) || '–', null, SV.nto); }
       h += this._li('mdi:motion-sensor', 'Probuzení přiblížením', '0 = vypnuto', isNaN(pxm) ? '–' : pxm > 0 ? `${pxm.toLocaleString('cs-CZ')} m` : 'vypnuto', null, SV.pxm);
       h += this._li('mdi:brightness-4', 'Ztlumení bez dotyku', 'úvodní obrazovka', isNaN(N(SV.idle)) ? '–' : `po ${Math.round(N(SV.idle))} s na ${Math.round(N(SV.idlep))} %`, null, SV.idle);
