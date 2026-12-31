@@ -18,6 +18,8 @@ substitutions:
   # Home Assistant entities of the house (override them in the device file)
   ha_leak_rooms: sensor.water_leak_rooms    # text: rooms of all wet leak sensors, comma separated, empty = dry (HA template helper)
   ha_water_valve: switch.uzaver_vody        # main water valve: on = open, off = shut (closed by the house automation on a leak)
+  ha_room_temp: sensor.teplomer_sauna_temperature   # room temperature shown on the panel (Zigbee thermometer in the sauna room)
+  ha_room_humidity: sensor.teplomer_sauna_humidity  # room humidity shown on the panel (same thermometer)
   w_cap: "600"
   s_cap: "14"
   w_body: "400"
@@ -297,6 +299,8 @@ globals:
   - {id: g_tn, type: int, initial_value: "0"}
   - {id: g_vl_rst, type: int, initial_value: "0"}         # VL53L0X stuck-read restarts since boot
   - {id: g_sht_ms, type: uint32_t, initial_value: "0"}    # last SHT40 reading
+  - {id: g_room_ha_ms, type: uint32_t, initial_value: "0"}   # last room temperature from HA (0 = none / unavailable)
+  - {id: g_roomh_ha_ms, type: uint32_t, initial_value: "0"}  # last room humidity from HA (0 = none / unavailable)
   - {id: g_room_h, type: float, initial_value: "NAN"}
   - {id: g_lux, type: float, initial_value: "NAN"}
   - {id: g_theme, type: int, initial_value: "0", restore_value: true}    # 0 light · 1 dark · 2 auto (dark while the sun is down, computed on the panel: sun_el)
@@ -475,12 +479,31 @@ sensor:
       id: room_t
       filters: [{offset: -2.2}]   # SHT40 self-heating in the cover: -2.2 C vs the room Tado (2026-12-26)
       accuracy_decimals: 1
-      on_value: {then: [lambda: 'id(g_room_t) = x; id(g_sht_ms) = millis();']}
+      # the panel shows the HA room thermometer (the SHT40 in the cover reads too high); SHT40 only as fallback when HA sent nothing for 30 min
+      on_value: {then: [lambda: 'id(g_sht_ms) = millis(); if (!id(g_room_ha_ms) || millis() - id(g_room_ha_ms) > 1800000) id(g_room_t) = x;']}
     humidity:
       name: Room Humidity
       id: room_h
       accuracy_decimals: 0
-      on_value: {then: [lambda: 'id(g_room_h) = x;']}
+      on_value: {then: [lambda: 'if (!id(g_roomh_ha_ms) || millis() - id(g_roomh_ha_ms) > 1800000) id(g_room_h) = x;']}   # fallback only, like the temperature
+  - platform: homeassistant            # room temperature for the panel: ${ha_room_temp} (reports every ~5 min)
+    id: ha_room_t
+    entity_id: ${ha_room_temp}
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            if (std::isnan(x)) { id(g_room_ha_ms) = 0; if (!std::isnan(id(room_t).state)) id(g_room_t) = id(room_t).state; return; }
+            id(g_room_t) = x; id(g_room_ha_ms) = millis();
+  - platform: homeassistant            # room humidity for the panel: ${ha_room_humidity}
+    id: ha_room_h
+    entity_id: ${ha_room_humidity}
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            if (std::isnan(x)) { id(g_roomh_ha_ms) = 0; if (!std::isnan(id(room_h).state)) id(g_room_h) = id(room_h).state; return; }
+            id(g_room_h) = x; id(g_roomh_ha_ms) = millis();
   - platform: vl53l0x                   # proximity: someone in front of the panel wakes it, no touch needed
     i2c_id: bus_a
     address: 0x29
