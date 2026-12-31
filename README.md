@@ -7,6 +7,8 @@ and all mains wiring stay. The new controller plugs into the old ribbon and the 
 Built for one sauna: SAWO SCA-60NS heater (6 kW, 3N~ 400 V) with an EDS SA-M3 power board. Other EDS / SaunaTop
 controls may use the same boards, but that is not verified.
 
+![The finished panel on the sauna wall](docs/images/photos/00-final-panel-on-wall.jpg)
+
 ## What you get
 
 - Start / stop, target temperature (40–105 °C), session length, four programs and a weekly plan, from the 7" panel at
